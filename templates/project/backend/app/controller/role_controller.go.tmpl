@@ -54,6 +54,11 @@ func (c *RoleController) GetRoleList(w http.ResponseWriter, r *http.Request) {
 
 // AddRole 新增角色
 func (c *RoleController) AddRole(w http.ResponseWriter, r *http.Request) {
+	operatorID, ok := middleware.CurrentUserIDFromJWT(r)
+	if !ok {
+		Fail(w, http.StatusUnauthorized, "未授权访问")
+		return
+	}
 	var req dto.AddRoleRequest
 	if !BindJSON(w, r, &req) {
 		return
@@ -62,7 +67,7 @@ func (c *RoleController) AddRole(w http.ResponseWriter, r *http.Request) {
 		Fail(w, http.StatusBadRequest, "角色名称和编码不能为空")
 		return
 	}
-	if err := c.RoleService.AddRole(r.Context(), &req); err != nil {
+	if err := c.RoleService.AddRole(r.Context(), operatorID, &req); err != nil {
 		FailByError(w, err)
 		return
 	}
@@ -71,6 +76,11 @@ func (c *RoleController) AddRole(w http.ResponseWriter, r *http.Request) {
 
 // UpdateRole 更新角色
 func (c *RoleController) UpdateRole(w http.ResponseWriter, r *http.Request) {
+	operatorID, ok := middleware.CurrentUserIDFromJWT(r)
+	if !ok {
+		Fail(w, http.StatusUnauthorized, "未授权访问")
+		return
+	}
 	var req dto.UpdateRoleRequest
 	if !BindJSON(w, r, &req) {
 		return
@@ -79,7 +89,7 @@ func (c *RoleController) UpdateRole(w http.ResponseWriter, r *http.Request) {
 		Fail(w, http.StatusBadRequest, "角色ID和名称不能为空")
 		return
 	}
-	if err := c.RoleService.UpdateRole(r.Context(), &req); err != nil {
+	if err := c.RoleService.UpdateRole(r.Context(), operatorID, &req); err != nil {
 		FailByError(w, err)
 		return
 	}
@@ -88,6 +98,11 @@ func (c *RoleController) UpdateRole(w http.ResponseWriter, r *http.Request) {
 
 // DeleteRole 删除角色
 func (c *RoleController) DeleteRole(w http.ResponseWriter, r *http.Request) {
+	operatorID, ok := middleware.CurrentUserIDFromJWT(r)
+	if !ok {
+		Fail(w, http.StatusUnauthorized, "未授权访问")
+		return
+	}
 	var req dto.RoleIDRequest
 	if !BindJSON(w, r, &req) {
 		return
@@ -96,7 +111,7 @@ func (c *RoleController) DeleteRole(w http.ResponseWriter, r *http.Request) {
 		Fail(w, http.StatusBadRequest, "角色ID不能为空")
 		return
 	}
-	if err := c.RoleService.DeleteRole(r.Context(), req.RoleID); err != nil {
+	if err := c.RoleService.DeleteRole(r.Context(), operatorID, req.RoleID); err != nil {
 		FailByError(w, err)
 		return
 	}
@@ -105,11 +120,16 @@ func (c *RoleController) DeleteRole(w http.ResponseWriter, r *http.Request) {
 
 // UpdateRoleStatus 更新角色状态
 func (c *RoleController) UpdateRoleStatus(w http.ResponseWriter, r *http.Request) {
+	operatorID, ok := middleware.CurrentUserIDFromJWT(r)
+	if !ok {
+		Fail(w, http.StatusUnauthorized, "未授权访问")
+		return
+	}
 	var req dto.UpdateRoleStatusRequest
 	if !BindJSON(w, r, &req) {
 		return
 	}
-	if err := c.RoleService.UpdateRoleStatus(r.Context(), req.RoleID, req.Status); err != nil {
+	if err := c.RoleService.UpdateRoleStatus(r.Context(), operatorID, req.RoleID, req.Status); err != nil {
 		FailByError(w, err)
 		return
 	}

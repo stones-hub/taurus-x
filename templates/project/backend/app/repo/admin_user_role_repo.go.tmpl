@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"{{ .Module }}/app/model"
 )
@@ -79,6 +80,29 @@ func (r *AdminUserRoleRepository) FindUserPermissions(ctx context.Context, userI
 		Where("ur.user_id = ? AND r.status = 1 AND p.status = 1", userID).
 		Find(&perms).Error
 	return perms, err
+}
+
+// LockGrantablePermissionIDs 加锁当前读某个账号的**授权上限**：启用中的角色名下的全部权限 ID
+// （可能有重复，调用方按集合使用）。
+//
+// 与 FindUserPermissions 的口径刻意不同：
+//   - 角色必须启用（r.status = 1）—— 禁用角色不贡献权限，也就不构成上限；
+//   - **不看权限行自身的 status** —— 权限状态对所有人同时生效，不改变谁大谁小，
+//     拿它过滤反而会让「某条权限临时禁用」把普通管理员的上限收窄，管不了本该能管的账号。
+//
+// 用 FOR SHARE：这是授权判定的依据，必须是当前读；共享锁同时挡住判定到写入之间
+// 有人改这个账号的角色关联、改这些角色的状态或权限。InnoDB 对联表的加锁读会锁住
+// 三张表里扫描到的行，所以关联表、角色表、角色权限表都在锁里。
+func (r *AdminUserRoleRepository) LockGrantablePermissionIDs(ctx context.Context, userID uint64) ([]uint64, error) {
+	var ids []uint64
+	err := r.db.WithContext(ctx).
+		Table("admin_user_roles ur").
+		Clauses(clause.Locking{Strength: lockForShare}).
+		Joins("JOIN admin_roles r ON r.role_id = ur.role_id").
+		Joins("JOIN admin_role_permissions rp ON rp.role_id = ur.role_id").
+		Where("ur.user_id = ? AND r.status = 1", userID).
+		Pluck("rp.permission_id", &ids).Error
+	return ids, err
 }
 
 // UserRole 返回用户-角色关联仓储

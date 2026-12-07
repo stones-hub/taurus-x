@@ -1,0 +1,275 @@
+package controller
+
+// 角色管理与权限定义的授权上限回归（真实调用链：handler → service → repo → sqlmock）。
+//
+// 背景（真库实测复现过）：接口权限只回答「能不能调这个接口」，原实现里
+//   - 持有 /admin/role/update 的普通管理员可以往自己所在的角色里加任意权限，改完立即生效；
+//   - 持有 /admin/role/add + /admin/role/assign 的可以造一个大权限角色再分给自己；
+//   - 持有权限管理接口的可以改权限定义（例如把自己持有的普通权限的 path 改成别的接口）。
+// 修复后的规则：非超管建 / 改角色的权限集合、改 / 删 / 启停的角色现有权限，都必须
+// ⊆ 自己的授权上限；权限定义的写入只允许超管。
+//
+// 与 user_admin_guard_test 同一套做法：sqlmock 按顺序匹配，拒绝用例只登记读语句，
+// 任何写入都会撞上「未预期的语句」—— 这就是「拒绝时零写入」的硬断言。
+
+import (
+	"database/sql/driver"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	sqlmock "github.com/DATA-DOG/go-sqlmock"
+
+	"{{ .Module }}/app/dto"
+	"{{ .Module }}/app/repo"
+	"{{ .Module }}/app/service"
+)
+
+// expectPermissionsExist 登记角色写入前的「权限 ID 存在性」只读校验（事务之前，逐个查）。
+func expectPermissionsExist(mock sqlmock.Sqlmock, permIDs ...uint64) {
+	for _, id := range permIDs {
+		mock.ExpectQuery(sel("admin_permissions")).
+			WillReturnRows(sqlmock.NewRows([]string{"permission_id", "status"}).AddRow(id, 1))
+	}
+}
+
+// expectLockRole 登记「排他锁当前读目标角色行 + 它现有的权限」（lockMutableRole）。
+func expectLockRole(mock sqlmock.Sqlmock, id identity, permIDs ...uint64) {
+	mock.ExpectQuery(lockSel("admin_roles")).WithArgs(firstArgs(id.roleID)...).
+		WillReturnRows(roleRows().AddRow(id.roleID, id.roleCode, id.isSystem, id.status))
+	rows := sqlmock.NewRows([]string{"id", "role_id", "permission_id"})
+	for i, p := range permIDs {
+		rows.AddRow(i+1, id.roleID, p)
+	}
+	mock.ExpectQuery(lockSel("admin_role_permissions")).WithArgs(id.roleID).WillReturnRows(rows)
+}
+
+// expectOrdinaryOperator 登记「锁定非超管操作人 + 当前读身份 + 授权上限」（lockOperatorAuthority）。
+func expectOrdinaryOperator(mock sqlmock.Sqlmock) {
+	expectLockUserRow(mock, operatorOrdinaryID, "operator")
+	expectRolesOf(mock, operatorOrdinaryID, ordinaryRole)
+	expectCeiling(mock, operatorOrdinaryID, ordinaryRolePerms...)
+}
+
+// expectSuperOperator 超管：不读授权上限。
+func expectSuperOperator(mock sqlmock.Sqlmock) {
+	expectLockUserRow(mock, operatorSuperID, "super")
+	expectRolesOf(mock, operatorSuperID, superRole)
+}
+
+// ---------- 角色管理 ----------
+
+// TestAddRole_OrdinaryAdminCannotCreateRoleBeyondOwn 普通管理员不能造一个权限比自己大的角色。
+func TestAddRole_OrdinaryAdminCannotCreateRoleBeyondOwn(t *testing.T) {
+	c, mock := newRoleController(t)
+
+	mock.ExpectQuery(sel("admin_roles")).WillReturnRows(roleRows()) // 编码不重复
+	mock.ExpectQuery(sel("admin_roles")).WillReturnRows(roleRows()) // 名称不重复
+	expectPermissionsExist(mock, 201, 243)
+	mock.ExpectBegin()
+	expectOrdinaryOperator(mock)
+	mock.ExpectRollback()
+
+	rec := httptest.NewRecorder()
+	c.AddRole(rec, jwtRequest(t, operatorOrdinaryID, dto.AddRoleRequest{
+		RoleName: "权限管理员", RoleCode: "perm_admin", PermissionIDs: []uint64{201, 243},
+	}))
+
+	if got := respCode(t, rec); got != http.StatusForbidden {
+		t.Errorf("建超出自身权限的角色应回 403，实际 body.code = %d", got)
+	}
+	assertNoUnexpectedSQL(t, mock)
+}
+
+// TestUpdateRole_OrdinaryAdminCannotAddPermissionToOwnRole 往自己所在的角色里加
+// 自己没有的权限：实测复现过的提权路径，改完立即生效。拒绝时零写入。
+func TestUpdateRole_OrdinaryAdminCannotAddPermissionToOwnRole(t *testing.T) {
+	c, mock := newRoleController(t)
+
+	next := append(append([]uint64{}, ordinaryRolePerms...), 243)
+	expectPermissionsExist(mock, next...)
+	mock.ExpectBegin()
+	expectOrdinaryOperator(mock)
+	expectLockRole(mock, ordinaryRole, ordinaryRolePerms...)
+	mock.ExpectRollback()
+
+	rec := httptest.NewRecorder()
+	c.UpdateRole(rec, jwtRequest(t, operatorOrdinaryID, dto.UpdateRoleRequest{
+		RoleID: roleOrdinaryID, RoleName: "运维", PermissionIDs: next,
+	}))
+
+	if got := respCode(t, rec); got != http.StatusForbidden {
+		t.Errorf("给自己所在角色加权限应回 403，实际 body.code = %d", got)
+	}
+	assertNoUnexpectedSQL(t, mock)
+}
+
+// TestUpdateRole_OrdinaryAdminCannotEditMorePrivilegedRole 即使只是缩减权限，也不能改
+// 一个比自己大的角色（改它等于改持有它的人的权力）。
+func TestUpdateRole_OrdinaryAdminCannotEditMorePrivilegedRole(t *testing.T) {
+	c, mock := newRoleController(t)
+
+	expectPermissionsExist(mock, 201)
+	mock.ExpectBegin()
+	expectOrdinaryOperator(mock)
+	expectLockRole(mock, powerRole, powerRolePerms...)
+	mock.ExpectRollback()
+
+	rec := httptest.NewRecorder()
+	c.UpdateRole(rec, jwtRequest(t, operatorOrdinaryID, dto.UpdateRoleRequest{
+		RoleID: rolePowerID, RoleName: "权限管理员", PermissionIDs: []uint64{201},
+	}))
+
+	if got := respCode(t, rec); got != http.StatusForbidden {
+		t.Errorf("改更高权限的角色应回 403，实际 body.code = %d", got)
+	}
+	assertNoUnexpectedSQL(t, mock)
+}
+
+// TestUpdateRoleStatus_OrdinaryAdminCannotToggleMorePrivilegedRole 启停更高权限的角色同样拒绝。
+func TestUpdateRoleStatus_OrdinaryAdminCannotToggleMorePrivilegedRole(t *testing.T) {
+	c, mock := newRoleController(t)
+
+	mock.ExpectBegin()
+	expectOrdinaryOperator(mock)
+	expectLockRole(mock, powerRole, powerRolePerms...)
+	mock.ExpectRollback()
+
+	rec := httptest.NewRecorder()
+	c.UpdateRoleStatus(rec, jwtRequest(t, operatorOrdinaryID, dto.UpdateRoleStatusRequest{RoleID: rolePowerID, Status: 0}))
+
+	if got := respCode(t, rec); got != http.StatusForbidden {
+		t.Errorf("启停更高权限的角色应回 403，实际 body.code = %d", got)
+	}
+	assertNoUnexpectedSQL(t, mock)
+}
+
+// TestUpdateRoleStatus_OrdinaryAdminTogglesRoleWithinOwn 上限以内照常可用。
+func TestUpdateRoleStatus_OrdinaryAdminTogglesRoleWithinOwn(t *testing.T) {
+	c, mock := newRoleController(t)
+
+	mock.ExpectBegin()
+	expectOrdinaryOperator(mock)
+	expectLockRole(mock, ordinaryRole, 201, 204)
+	mock.ExpectExec(upd("admin_roles")).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	rec := httptest.NewRecorder()
+	c.UpdateRoleStatus(rec, jwtRequest(t, operatorOrdinaryID, dto.UpdateRoleStatusRequest{RoleID: roleOrdinaryID, Status: 0}))
+
+	if got := respCode(t, rec); got != http.StatusOK {
+		t.Errorf("上限以内启停角色应成功，实际 body.code = %d，body = %s", got, rec.Body.String())
+	}
+	assertNoUnexpectedSQL(t, mock)
+}
+
+// TestUpdateRole_SuperAdminUnrestricted 超管不受上限约束：不读上限，直接改。
+func TestUpdateRole_SuperAdminUnrestricted(t *testing.T) {
+	c, mock := newRoleController(t)
+
+	expectPermissionsExist(mock, 201, 243)
+	mock.ExpectBegin()
+	expectSuperOperator(mock)
+	expectLockRole(mock, ordinaryRole, 201)
+	mock.ExpectExec(upd("admin_roles")).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(sel("admin_role_permissions")).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "role_id", "permission_id"}).AddRow(1, roleOrdinaryID, 201))
+	mock.ExpectExec(del("admin_role_permissions")).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(ins("admin_role_permissions")).WillReturnResult(sqlmock.NewResult(10, 1))
+	mock.ExpectExec(ins("admin_role_permissions")).WillReturnResult(sqlmock.NewResult(11, 1))
+	mock.ExpectCommit()
+
+	rec := httptest.NewRecorder()
+	c.UpdateRole(rec, jwtRequest(t, operatorSuperID, dto.UpdateRoleRequest{
+		RoleID: roleOrdinaryID, RoleName: "运维", PermissionIDs: []uint64{201, 243},
+	}))
+
+	if got := respCode(t, rec); got != http.StatusOK {
+		t.Errorf("超管改角色应成功，实际 body.code = %d，body = %s", got, rec.Body.String())
+	}
+	assertNoUnexpectedSQL(t, mock)
+}
+
+// ---------- 权限定义：仅超管 ----------
+
+func newPermissionController(t *testing.T) (*PermissionController, sqlmock.Sqlmock) {
+	t.Helper()
+	db, mock := newMockDB(t)
+	store := repo.NewStoreWithDB(db)
+	return &PermissionController{
+		PermissionService: service.NewAdminPermissionsService(store),
+		RoleService:       service.NewAdminRoleService(store),
+	}, mock
+}
+
+// expectIsSuperAdmin 登记 IsUserSuperAdmin 的两步读：用户的角色关联 → 角色行。
+func expectIsSuperAdmin(mock sqlmock.Sqlmock, userID uint64, id identity) {
+	mock.ExpectQuery(sel("admin_user_roles")).WithArgs(userID).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "role_id"}).AddRow(1, userID, id.roleID))
+	mock.ExpectQuery(sel("admin_roles")).WithArgs([]driver.Value{id.roleID, 1}...).
+		WillReturnRows(roleRows().AddRow(id.roleID, id.roleCode, id.isSystem, id.status))
+}
+
+// TestPermissionWrites_NonSuperAdminRejected 非超管即使持有权限管理接口权限，也不能写权限定义。
+// 拒绝发生在任何权限表读写之前。
+func TestPermissionWrites_NonSuperAdminRejected(t *testing.T) {
+	cases := []struct {
+		name    string
+		handler func(c *PermissionController) http.HandlerFunc
+		body    interface{}
+	}{
+		{"新增", func(c *PermissionController) http.HandlerFunc { return c.AddPermission },
+			dto.AddPermissionRequest{PermissionName: "导出", PermissionCode: "report:export", PermissionType: 3, Path: "/admin/role/assign"}},
+		{"修改", func(c *PermissionController) http.HandlerFunc { return c.UpdatePermission },
+			dto.UpdatePermissionRequest{PermissionID: 900, PermissionName: "导出", PermissionCode: "report:export", PermissionType: 3, Path: "/admin/role/assign"}},
+		{"删除", func(c *PermissionController) http.HandlerFunc { return c.DeletePermission },
+			dto.PermissionIDRequest{PermissionID: 201}},
+		{"启停", func(c *PermissionController) http.HandlerFunc { return c.UpdatePermissionStatus },
+			dto.UpdatePermissionStatusRequest{PermissionID: 201, Status: 0}},
+		{"定性", func(c *PermissionController) http.HandlerFunc { return c.UpdatePermissionIsSystem },
+			dto.UpdatePermissionIsSystemRequest{PermissionID: 900, IsSystem: 1}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, mock := newPermissionController(t)
+			expectIsSuperAdmin(mock, operatorOrdinaryID, ordinaryRole)
+
+			rec := httptest.NewRecorder()
+			tc.handler(c)(rec, jwtRequest(t, operatorOrdinaryID, tc.body))
+
+			if got := respCode(t, rec); got != http.StatusForbidden {
+				t.Errorf("非超管写权限定义应回 403，实际 body.code = %d", got)
+			}
+			assertNoUnexpectedSQL(t, mock)
+		})
+	}
+}
+
+// TestAddPermission_SuperAdminAllowed 超管照常可以新增权限。
+func TestAddPermission_SuperAdminAllowed(t *testing.T) {
+	c, mock := newPermissionController(t)
+	expectIsSuperAdmin(mock, operatorSuperID, superRole)
+	mock.ExpectQuery(sel("admin_permissions")).WillReturnRows(sqlmock.NewRows([]string{"permission_id"})) // 编码不重复
+	mock.ExpectExec(ins("admin_permissions")).WillReturnResult(sqlmock.NewResult(900, 1))
+
+	rec := httptest.NewRecorder()
+	c.AddPermission(rec, jwtRequest(t, operatorSuperID, dto.AddPermissionRequest{
+		PermissionName: "导出", PermissionCode: "report:export", PermissionType: 2,
+	}))
+
+	if got := respCode(t, rec); got != http.StatusOK {
+		t.Errorf("超管新增权限应成功，实际 body.code = %d，body = %s", got, rec.Body.String())
+	}
+	assertNoUnexpectedSQL(t, mock)
+}
+
+// TestPermissionWrites_WithoutJWTRejected 没有 JWT 直接 401，不碰库。
+func TestPermissionWrites_WithoutJWTRejected(t *testing.T) {
+	c, mock := newPermissionController(t)
+	rec := httptest.NewRecorder()
+	c.AddPermission(rec, httptest.NewRequest(http.MethodPost, "/admin/permission/add", nil))
+	if got := respCode(t, rec); got != http.StatusUnauthorized {
+		t.Errorf("无 JWT 应回 401，实际 body.code = %d", got)
+	}
+	assertNoUnexpectedSQL(t, mock)
+}

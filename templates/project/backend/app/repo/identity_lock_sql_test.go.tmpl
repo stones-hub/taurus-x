@@ -109,6 +109,46 @@ func TestIdentityLockSQL_LockingReadsCarryLockClause(t *testing.T) {
 			},
 			purpose: "已禁用的 super_admin 同样是超管身份的证据，判定不能过滤状态",
 		},
+		{
+			name:   "授权上限联表共享锁",
+			table:  "admin_role_permissions",
+			clause: "FOR SHARE",
+			run: func(db *gorm.DB) error {
+				_, err := NewAdminUserRoleRepositoryWithDB(db).LockGrantablePermissionIDs(ctx, 7)
+				return err
+			},
+			purpose: "授权上限是「能授出什么」的判定依据，读到快照里的旧上限就能按旧权力授出",
+		},
+		{
+			name:   "角色权限共享锁",
+			table:  "admin_role_permissions",
+			clause: "FOR SHARE",
+			run: func(db *gorm.DB) error {
+				_, err := NewAdminRolePermissionsRepositoryWithDB(db).PermissionIDsByRoleIDsForShare(ctx, []uint64{3, 5})
+				return err
+			},
+			purpose: "被增删 / 被管理的角色有多大，判定到写入之间不能被别人改",
+		},
+		{
+			name:   "被改角色的权限排他锁",
+			table:  "admin_role_permissions",
+			clause: "FOR UPDATE",
+			run: func(db *gorm.DB) error {
+				_, err := NewAdminRolePermissionsRepositoryWithDB(db).LockPermissionIDsByRoleID(ctx, 3)
+				return err
+			},
+			purpose: "改 / 删 / 启停角色前读它现有的权限，本事务随后要改这些行",
+		},
+		{
+			name:   "被改角色行排他锁",
+			table:  "admin_roles",
+			clause: "FOR UPDATE",
+			run: func(db *gorm.DB) error {
+				_, err := NewAdminRoleRepositoryWithDB(db).LockByRoleIDAnyStatus(ctx, 3)
+				return err
+			},
+			purpose: "系统角色与授权上限的判定到写入之间，角色行不能被别人改",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sql := captureSQL(t, tc.run)
@@ -216,5 +256,22 @@ func TestIdentityLockSQL_DeleteRolesByUserIDCondition(t *testing.T) {
 	// 没有 WHERE 会删空整张表
 	if !strings.Contains(strings.ToUpper(sql), "WHERE") {
 		t.Errorf("DELETE 没有 WHERE，会清空整张关联表。SQL: %s", sql)
+	}
+}
+
+// TestIdentityLockSQL_GrantCeilingCountsOnlyEnabledRoles 授权上限只算启用角色，且不看权限行状态。
+//
+// 少了 r.status = 1，禁用角色也会抬高上限（禁用了照样能按它授权）；
+// 多了 p.status 过滤，某条权限临时禁用就会收窄普通管理员的上限，管不了本该能管的账号。
+func TestIdentityLockSQL_GrantCeilingCountsOnlyEnabledRoles(t *testing.T) {
+	sql := captureSQL(t, func(db *gorm.DB) error {
+		_, err := NewAdminUserRoleRepositoryWithDB(db).LockGrantablePermissionIDs(context.Background(), 7)
+		return err
+	})
+	if !strings.Contains(sql, "r.status = 1") {
+		t.Errorf("授权上限没有过滤禁用角色。SQL: %s", sql)
+	}
+	if strings.Contains(sql, "p.status") || strings.Contains(sql, "admin_permissions") {
+		t.Errorf("授权上限不应按权限行状态过滤。SQL: %s", sql)
 	}
 }

@@ -53,7 +53,7 @@ const internalErrorMessage = "服务内部错误，请稍后重试"
 //     客户端只拿到通用提示。白名单判定，没标成业务错误的新错误默认不回显。
 func FailByError(w http.ResponseWriter, err error) {
 	if errors.Is(err, service.ErrForbidden) {
-		Fail(w, http.StatusForbidden, service.ErrForbidden.Error())
+		Fail(w, http.StatusForbidden, service.ForbiddenMessage(err))
 		return
 	}
 	if msg, ok := helper.PublicMessage(err); ok {

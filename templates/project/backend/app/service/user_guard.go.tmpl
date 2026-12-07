@@ -101,6 +101,9 @@ type userWriteGuard struct {
 	// TargetRoleFacts 目标账号此刻的角色事实，供调用方接着做角色变更判定
 	// （CheckRoleAssignmentAllowed），避免同一事务里重复查两遍
 	TargetRoleFacts []RoleFact
+	// OperatorCeiling 非超管操作人的授权上限（启用角色名下的权限 ID 集合，加锁当前读）；
+	// 超管为 nil（不受上限约束）。供调用方接着判定角色增删（checkRoleChangeWithinGrant）。
+	OperatorCeiling map[uint64]bool
 }
 
 // guardUserWrite 用户管理写入的统一前置检查，**必须在任何写入之前调用**，
@@ -156,11 +159,107 @@ func guardUserWrite(ctx context.Context, tx *repo.Tx, operatorID, targetID uint6
 	if err := CheckTargetUserManageable(operatorIsSuperAdmin, targetFacts); err != nil {
 		return nil, err
 	}
+
+	// 授权上限：非超管只能管理权限不超过自己的账号。只挡超管账号不够 ——
+	// 「重置一个权限比自己大的普通账号的密码再登录进去」同样是提权。
+	// 操作自己时不做这一项：管理自己不会让自己多出权限，给自己改角色另由
+	// checkRoleChangeWithinGrant 按「本次增删的角色」衡量。
+	var ceiling map[uint64]bool
+	if !operatorIsSuperAdmin {
+		ceiling, err = lockOperatorCeiling(ctx, tx, operatorID)
+		if err != nil {
+			return nil, err
+		}
+		if targetID != operatorID {
+			targetPerms, err := tx.RolePermission().PermissionIDsByRoleIDsForShare(ctx, roleIDsOf(targetRoles))
+			if err != nil {
+				return nil, err
+			}
+			if err := CheckPermissionsWithinGrant(false, ceiling, targetPerms); err != nil {
+				return nil, err
+			}
+		}
+	}
 	return &userWriteGuard{
 		Target:               target,
 		OperatorIsSuperAdmin: operatorIsSuperAdmin,
 		TargetRoleFacts:      targetFacts,
+		OperatorCeiling:      ceiling,
 	}, nil
+}
+
+// checkRoleChangeWithinGrant 角色增删的授权上限：非超管本次**新增或移除**的每个角色，
+// 其全部权限（不看状态）都必须在操作人的上限之内。
+//
+// 只拦受保护角色（CheckRoleAssignmentAllowed）挡不住「把一个权限比自己大的普通角色
+// 分给自己 / 分给同伙」。必须在 guardUserWrite 之后、任何写入之前、同一个事务里调用；
+// 角色权限用 FOR SHARE 当前读，判定到写入之间别人改不了这些角色的权限。
+func checkRoleChangeWithinGrant(ctx context.Context, tx *repo.Tx, g *userWriteGuard, current, next []RoleFact) error {
+	if g.OperatorIsSuperAdmin {
+		return nil
+	}
+	perms, err := tx.RolePermission().PermissionIDsByRoleIDsForShare(ctx, RoleDelta(current, next))
+	if err != nil {
+		return err
+	}
+	return CheckPermissionsWithinGrant(false, g.OperatorCeiling, perms)
+}
+
+// lockOperatorCeiling 加锁当前读操作人的授权上限（见 repo.LockGrantablePermissionIDs 的口径）。
+// 调用方必须已经锁住操作人的用户行并确认他不是超管。
+func lockOperatorCeiling(ctx context.Context, tx *repo.Tx, operatorID uint64) (map[uint64]bool, error) {
+	ids, err := tx.UserRole().LockGrantablePermissionIDs(ctx, operatorID)
+	if err != nil {
+		return nil, err
+	}
+	ceiling := make(map[uint64]bool, len(ids))
+	for _, id := range ids {
+		ceiling[id] = true
+	}
+	return ceiling, nil
+}
+
+// operatorAuthority 角色管理（建 / 改 / 删 / 启停角色）前锁定并当前读出的操作人权力事实。
+type operatorAuthority struct {
+	IsSuperAdmin bool
+	// Ceiling 非超管的授权上限；超管为 nil
+	Ceiling map[uint64]bool
+}
+
+// lockOperatorAuthority 角色管理入口在事务开头调用：锁操作人的用户行（与 guardUserWrite
+// 同一个锁锚、同一个顺序：先用户行，再身份），当前读身份与授权上限。
+// 操作人账号不存在时 fail closed。
+func lockOperatorAuthority(ctx context.Context, tx *repo.Tx, operatorID uint64) (*operatorAuthority, error) {
+	if operatorID == 0 {
+		return nil, ErrForbidden
+	}
+	locked, err := lockUserRowsAscending(ctx, tx, operatorID)
+	if err != nil {
+		return nil, err
+	}
+	if locked[operatorID] == nil {
+		return nil, ErrForbidden
+	}
+	roles, err := currentUserRoles(ctx, tx, operatorID)
+	if err != nil {
+		return nil, err
+	}
+	auth := &operatorAuthority{IsSuperAdmin: holdsEnabledSuperAdmin(roles)}
+	if !auth.IsSuperAdmin {
+		if auth.Ceiling, err = lockOperatorCeiling(ctx, tx, operatorID); err != nil {
+			return nil, err
+		}
+	}
+	return auth, nil
+}
+
+// roleIDsOf 取一组角色的 ID。
+func roleIDsOf(roles []model.AdminRole) []uint64 {
+	ids := make([]uint64, 0, len(roles))
+	for i := range roles {
+		ids = append(ids, roles[i].RoleID)
+	}
+	return ids
 }
 
 // lockUserRowsAscending 按 user_id 升序、去重锁定这些账号的用户行（SELECT ... FOR UPDATE）。

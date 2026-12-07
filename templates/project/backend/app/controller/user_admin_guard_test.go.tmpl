@@ -214,6 +214,42 @@ func expectNoRolesOf(mock sqlmock.Sqlmock, userID uint64) {
 		sqlmock.NewRows([]string{"id", "user_id", "role_id"}))
 }
 
+// 授权上限场景里各角色挂的权限（接口权限 ID，取自 init.sql）。
+// ordinaryRole（ops_admin）= 用户列表 / 更新 / 启停 / 分配角色；
+// powerRole 比它多一条「新增权限」——普通管理员不能把它授出去，也不能管理持有它的人。
+var (
+	ordinaryRolePerms = []uint64{201, 204, 206, 228}
+	powerRole         = identity{roleID: rolePowerID, roleCode: "perm_admin", isSystem: 0, status: 1}
+	powerRolePerms    = []uint64{201, 204, 206, 228, 243}
+)
+
+const rolePowerID uint64 = 7
+
+// expectCeiling 登记一次「加锁当前读非超管操作人的授权上限」：
+// 启用角色 × 角色权限的联表读，必须带 FOR SHARE（判定依据是当前事实，并挡住并发改动）。
+func expectCeiling(mock sqlmock.Sqlmock, operatorID uint64, permIDs ...uint64) {
+	rows := sqlmock.NewRows([]string{"permission_id"})
+	for _, id := range permIDs {
+		rows.AddRow(id)
+	}
+	mock.ExpectQuery("SELECT .*permission_id.* FROM admin_user_roles ur .*r.status = 1.* FOR SHARE").
+		WithArgs(operatorID).WillReturnRows(rows)
+}
+
+// expectRolePerms 登记一次「加锁当前读一组角色名下的全部权限」（FOR SHARE）。
+// 用于授权上限里被衡量的一侧：目标账号持有的角色、本次增删的角色。
+func expectRolePerms(mock sqlmock.Sqlmock, roleIDs []uint64, permIDs ...uint64) {
+	args := make([]driver.Value, 0, len(roleIDs))
+	for _, id := range roleIDs {
+		args = append(args, id)
+	}
+	rows := sqlmock.NewRows([]string{"role_id", "permission_id"})
+	for _, id := range permIDs {
+		rows.AddRow(roleIDs[0], id)
+	}
+	mock.ExpectQuery(shareSel("admin_role_permissions")).WithArgs(args...).WillReturnRows(rows)
+}
+
 // expectRoleCheck 登记一次「校验入参角色 ID」（txRoleFactsByIDs，共享锁当前读）。
 func expectRoleCheck(mock sqlmock.Sqlmock, id identity) {
 	mock.ExpectQuery(shareSel("admin_roles")).WithArgs(firstArgs(id.roleID)...).
@@ -527,7 +563,10 @@ func TestUpdateUser_OrdinaryAdminManagesOrdinaryUser(t *testing.T) {
 	expectLockUserRow(mock, targetOrdinaryID, "staff")
 	expectRolesOf(mock, operatorOrdinaryID, ordinaryRole) // 操作人：普通管理员
 	expectRolesOf(mock, targetOrdinaryID, ordinaryRole)   // 目标：普通账号
+	expectCeiling(mock, operatorOrdinaryID, ordinaryRolePerms...)
+	expectRolePerms(mock, []uint64{roleOrdinaryID}, ordinaryRolePerms...) // 目标权限 ⊆ 上限
 	expectRoleCheck(mock, ordinaryRole)
+	// 角色保持不变：本次没有增删角色，不再读任何角色权限
 	mock.ExpectExec(upd("admin_users")).WillReturnResult(sqlmock.NewResult(0, 1))
 	expectReplaceRoles(mock, targetOrdinaryID, 1)
 	mock.ExpectCommit()
@@ -824,6 +863,8 @@ func TestUpdateUserStatus_OrdinaryAdminDisablesOrdinaryUser(t *testing.T) {
 	expectLockUserRow(mock, targetOrdinaryID, "staff")
 	expectRolesOf(mock, operatorOrdinaryID, ordinaryRole)
 	expectRolesOf(mock, targetOrdinaryID, ordinaryRole)
+	expectCeiling(mock, operatorOrdinaryID, ordinaryRolePerms...)
+	expectRolePerms(mock, []uint64{roleOrdinaryID}, ordinaryRolePerms...)
 	mock.ExpectExec(upd("admin_users")).WillReturnResult(sqlmock.NewResult(0, 1)) // status
 	mock.ExpectExec(upd("admin_users")).WillReturnResult(sqlmock.NewResult(0, 1)) // auth_version
 	mock.ExpectCommit()
@@ -879,6 +920,8 @@ func TestUpdateUserRoles_NonSuperAdminCannotGrantSuperAdmin(t *testing.T) {
 	expectLockUserRow(mock, targetOrdinaryID, "staff")
 	expectRolesOf(mock, operatorOrdinaryID, ordinaryRole)
 	expectNoRolesOf(mock, targetOrdinaryID)
+	expectCeiling(mock, operatorOrdinaryID, ordinaryRolePerms...)
+	// 目标零角色：没有可衡量的权限，不发语句
 	expectRoleCheck(mock, superRole)
 	mock.ExpectRollback()
 
@@ -1099,6 +1142,86 @@ func TestGetUserInfo_IncludesHeldDisabledRole(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("返回的角色列表里必须包含持有中的禁用角色 %d，实际 = %s", roleDisabledID, rec.Body.String())
+	}
+	assertNoUnexpectedSQL(t, mock)
+}
+
+// ---------- 授权上限：非超管只能授予 / 管理不超过自己权限的角色与账号 ----------
+
+// TestUpdateUser_OrdinaryAdminCannotResetMorePrivilegedUser 普通管理员不能重置一个
+// **权限比自己大的普通账号**的密码（重置后用它登录就是提权）。只挡超管账号不够。
+// 拒绝时零写入。
+func TestUpdateUser_OrdinaryAdminCannotResetMorePrivilegedUser(t *testing.T) {
+	c, mock := newUserController(t)
+
+	mock.ExpectBegin()
+	expectLockUserRow(mock, operatorOrdinaryID, "operator")
+	expectLockUserRow(mock, targetOrdinaryID, "perm-admin")
+	expectRolesOf(mock, operatorOrdinaryID, ordinaryRole)
+	expectRolesOf(mock, targetOrdinaryID, powerRole) // 目标持有比操作人大的普通角色
+	expectCeiling(mock, operatorOrdinaryID, ordinaryRolePerms...)
+	expectRolePerms(mock, []uint64{rolePowerID}, powerRolePerms...)
+	mock.ExpectRollback()
+
+	rec := httptest.NewRecorder()
+	c.UpdateUser(rec, jwtRequest(t, operatorOrdinaryID, dto.UpdateUserRequest{
+		UserID: targetOrdinaryID, Realname: "x", Password: "Reset1pwd",
+	}))
+
+	if got := respCode(t, rec); got != http.StatusForbidden {
+		t.Errorf("普通管理员重置更高权限账号的密码应回 403，实际 body.code = %d", got)
+	}
+	assertNoUnexpectedSQL(t, mock)
+}
+
+// TestUpdateUserRoles_OrdinaryAdminCannotGrantSelfBeyondOwn 普通管理员不能给**自己**
+// 加一个权限比自己大的普通角色（实测复现过的横向提权）。
+func TestUpdateUserRoles_OrdinaryAdminCannotGrantSelfBeyondOwn(t *testing.T) {
+	c, mock := newRoleController(t)
+
+	mock.ExpectBegin()
+	expectLockUserRow(mock, operatorOrdinaryID, "operator") // 操作自己：只锁一次
+	expectRolesOf(mock, operatorOrdinaryID, ordinaryRole)
+	expectCeiling(mock, operatorOrdinaryID, ordinaryRolePerms...)
+	expectRoleCheck(mock, ordinaryRole)
+	expectRoleCheck(mock, powerRole)
+	expectRolePerms(mock, []uint64{rolePowerID}, powerRolePerms...) // 只衡量本次新增的角色
+	mock.ExpectRollback()
+
+	rec := httptest.NewRecorder()
+	c.UpdateUserRoles(rec, jwtRequest(t, operatorOrdinaryID, dto.AssignUserRolesRequest{
+		UserID: operatorOrdinaryID, RoleIDs: []uint64{roleOrdinaryID, rolePowerID},
+	}))
+
+	if got := respCode(t, rec); got != http.StatusForbidden {
+		t.Errorf("给自己加更高权限的角色应回 403，实际 body.code = %d", got)
+	}
+	assertNoUnexpectedSQL(t, mock)
+}
+
+// TestUpdateUserRoles_OrdinaryAdminGrantsRoleWithinOwn 授权上限以内的分配照常可用：
+// 普通管理员把自己同级的角色分给一个零角色账号。
+func TestUpdateUserRoles_OrdinaryAdminGrantsRoleWithinOwn(t *testing.T) {
+	c, mock := newRoleController(t)
+
+	mock.ExpectBegin()
+	expectLockUserRow(mock, operatorOrdinaryID, "operator")
+	expectLockUserRow(mock, targetOrdinaryID, "staff")
+	expectRolesOf(mock, operatorOrdinaryID, ordinaryRole)
+	expectNoRolesOf(mock, targetOrdinaryID)
+	expectCeiling(mock, operatorOrdinaryID, ordinaryRolePerms...)
+	expectRoleCheck(mock, ordinaryRole)
+	expectRolePerms(mock, []uint64{roleOrdinaryID}, ordinaryRolePerms...)
+	expectReplaceRoles(mock, targetOrdinaryID, 1)
+	mock.ExpectCommit()
+
+	rec := httptest.NewRecorder()
+	c.UpdateUserRoles(rec, jwtRequest(t, operatorOrdinaryID, dto.AssignUserRolesRequest{
+		UserID: targetOrdinaryID, RoleIDs: []uint64{roleOrdinaryID},
+	}))
+
+	if got := respCode(t, rec); got != http.StatusOK {
+		t.Errorf("上限以内的角色分配应成功，实际 body.code = %d，body = %s", got, rec.Body.String())
 	}
 	assertNoUnexpectedSQL(t, mock)
 }

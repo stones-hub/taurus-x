@@ -28,7 +28,7 @@ func expectCreationPrechecks(mock sqlmock.Sqlmock) {
 }
 
 func TestAddUserTransactionalFailuresAndSuccess(t *testing.T) {
-	for _, stage := range []string{"invalid-role", "protected-role", "user-insert", "credential-insert", "role-insert", "success"} {
+	for _, stage := range []string{"invalid-role", "protected-role", "beyond-grant", "user-insert", "credential-insert", "role-insert", "success"} {
 		t.Run(stage, func(t *testing.T) {
 			controller, mock := newUserController(t)
 			req := creationRequest(t)
@@ -37,17 +37,26 @@ func TestAddUserTransactionalFailuresAndSuccess(t *testing.T) {
 				operatorID = operatorOrdinaryID
 				req.RoleIDs = []uint64{roleSuperID}
 			}
+			// 普通管理员新建账号时挂一个权限比自己大的普通角色：授权上限拒绝
+			if stage == "beyond-grant" {
+				operatorID = operatorOrdinaryID
+				req.RoleIDs = []uint64{rolePowerID}
+			}
 			expectCreationPrechecks(mock)
 			expectLockUserRow(mock, operatorID, "operator")
 			if operatorID == operatorSuperID {
 				expectRolesOf(mock, operatorID, superRole)
 			} else {
 				expectRolesOf(mock, operatorID, ordinaryRole)
+				expectCeiling(mock, operatorID, ordinaryRolePerms...)
 			}
 			if stage == "invalid-role" {
 				mock.ExpectQuery(shareSel("admin_roles")).WillReturnRows(roleRows())
 			} else if stage == "protected-role" {
 				mock.ExpectQuery(shareSel("admin_roles")).WillReturnRows(roleRows().AddRow(roleSuperID, superRole.roleCode, 1, 1))
+			} else if stage == "beyond-grant" {
+				expectRoleCheck(mock, powerRole)
+				expectRolePerms(mock, []uint64{rolePowerID}, powerRolePerms...)
 			} else {
 				mock.ExpectQuery(shareSel("admin_roles")).WillReturnRows(roleRows().AddRow(roleOrdinaryID, ordinaryRole.roleCode, 0, 1))
 				if stage == "user-insert" {
@@ -81,6 +90,9 @@ func TestAddUserTransactionalFailuresAndSuccess(t *testing.T) {
 			}
 			if stage == "protected-role" && code != 403 {
 				t.Fatalf("protected role accepted: code=%d", code)
+			}
+			if stage == "beyond-grant" && code != 403 {
+				t.Fatalf("role beyond operator's own permissions accepted: code=%d", code)
 			}
 			if stage != "success" && code == 200 {
 				t.Fatal("failed transaction reported success")

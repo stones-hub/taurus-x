@@ -85,6 +85,7 @@ func TestGenerate_Combinations(t *testing.T) {
 			assertNoDuplicateSetPasswordEntry(t, outDir)
 			assertSessionRevocationWiring(t, outDir)
 			assertUserManageGuardWiring(t, outDir)
+			assertRBACGrantCeilingWiring(t, outDir)
 			assertStartupSelfCheckWiring(t, outDir)
 			assertPasswordHashing(t, outDir)
 			assertSystemPermissionOnlyPromotable(t, outDir)
@@ -977,6 +978,71 @@ func assertSessionRevocationWiring(t *testing.T, outDir string) {
 // 行为由生成项目里的 app/controller/user_admin_guard_test.go 用 sqlmock 在**真实调用链**
 // 上验证「拒绝时零写入」，两者缺一不可：
 // 原来的漏洞恰恰是「纯守卫单测全绿，但守卫排在三次独立提交的最后一步」。
+// assertRBACGrantCeilingWiring 授权上限（防横向提权）必须接在每个改角色 / 改权限 / 管理账号的入口上。
+//
+// 真库实测复现过：只拦超管角色时，持有「分配角色」接口权限的普通管理员能把更大的普通角色
+// 分给自己，持有「修改角色」接口权限的能往自己所在的角色里加权限（立即生效）。
+// 这里钉住结构：判定在事务内、在写入之前；行为由生成项目里的 sqlmock 回归测试与真库验收覆盖。
+func assertRBACGrantCeilingWiring(t *testing.T, outDir string) {
+	t.Helper()
+	backend := filepath.Join(outDir, "backend")
+	svc := func(name string) string { return readFile(t, filepath.Join(backend, "app", "service", name)) }
+
+	guard := funcBody(svc("user_guard.go"), "func guardUserWrite(")
+	if !strings.Contains(guard, "lockOperatorCeiling(ctx, tx, operatorID)") ||
+		!strings.Contains(guard, "CheckPermissionsWithinGrant(false, ceiling, targetPerms)") {
+		t.Error("guardUserWrite 缺少授权上限：普通管理员可重置更高权限普通账号的密码再登录")
+	}
+
+	// 改角色关联的三个入口：上限判定排在写入之前
+	for _, tc := range []struct{ file, fn, write string }{
+		{"user_service.go", "func (s *AdminUserService) AddUser(", "replaceUserRolesTx("},
+		{"user_service.go", "func (s *AdminUserService) UpdateUser(", "replaceUserRolesTx("},
+		{"role_service.go", "func (s *AdminRoleService) UpdateUserRoles(", "replaceUserRolesTx("},
+	} {
+		body := funcBody(svc(tc.file), tc.fn)
+		at := strings.Index(body, "checkRoleChangeWithinGrant(ctx, tx,")
+		if at < 0 {
+			t.Errorf("%s %s 未调用 checkRoleChangeWithinGrant：可把更高权限的普通角色分给自己", tc.file, tc.fn)
+			continue
+		}
+		if w := strings.Index(body, tc.write); w >= 0 && w < at {
+			t.Errorf("%s %s 的写入排在授权上限判定之前", tc.file, tc.fn)
+		}
+	}
+
+	// 角色的建 / 改 / 删 / 启停：在事务内锁定操作人并判定上限
+	roleSvc := svc("role_service.go")
+	for _, fn := range []string{
+		"func (s *AdminRoleService) AddRole(ctx context.Context, operatorID uint64,",
+		"func (s *AdminRoleService) UpdateRole(ctx context.Context, operatorID uint64,",
+		"func (s *AdminRoleService) DeleteRole(ctx context.Context, operatorID, roleID uint64)",
+		"func (s *AdminRoleService) UpdateRoleStatus(ctx context.Context, operatorID, roleID uint64,",
+	} {
+		body := funcBody(roleSvc, fn)
+		if body == "" {
+			t.Errorf("role_service.go 找不到 %s（角色写入必须带操作人）", fn)
+			continue
+		}
+		if !strings.Contains(body, "s.store.RunInTx(") || !strings.Contains(body, "CheckPermissionsWithinGrant(auth.IsSuperAdmin, auth.Ceiling,") {
+			t.Errorf("%s 缺少事务内的授权上限判定：可往自己所在的角色里加权限", fn)
+		}
+	}
+
+	// 权限定义的写入只允许超管
+	permCtl := readFile(t, filepath.Join(backend, "app", "controller", "permission_controller.go"))
+	for _, fn := range []string{"AddPermission", "UpdatePermission", "DeletePermission", "UpdatePermissionStatus", "UpdatePermissionIsSystem"} {
+		body := funcBody(permCtl, "func (c *PermissionController) "+fn+"(")
+		if !strings.Contains(body, "c.requireSuperAdmin(w, r)") {
+			t.Errorf("PermissionController.%s 未要求超管：改权限定义可绕过授权上限", fn)
+		}
+	}
+
+	if _, err := os.Stat(filepath.Join(backend, "app", "controller", "rbac_grant_ceiling_test.go")); err != nil {
+		t.Errorf("缺少授权上限的回归测试 rbac_grant_ceiling_test.go: %v", err)
+	}
+}
+
 func assertUserManageGuardWiring(t *testing.T, outDir string) {
 	t.Helper()
 

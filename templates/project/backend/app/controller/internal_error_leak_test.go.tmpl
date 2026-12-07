@@ -87,7 +87,8 @@ func TestAdminEndpointsDoNotLeakInfrastructureErrors(t *testing.T) {
 				mock.ExpectQuery(".").WillReturnError(errors.New(leakDetail))
 			}
 			recorder := httptest.NewRecorder()
-			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			// 写接口（如新增角色）要从 JWT 取操作人；列表接口带上也无妨
+			req := withSelf(httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body)))
 			req.Header.Set("Content-Type", "application/json")
 			logs := captureLog(t)
 			tc.handler(repo.NewStoreWithDB(database))(recorder, req)
@@ -112,7 +113,7 @@ func TestBusinessErrorsKeepTheirMessage(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"role_id", "role_name", "role_code", "status"}).AddRow(3, "运维", "ops", 1))
 	controller := &RoleController{RoleService: service.NewAdminRoleService(repo.NewStoreWithDB(database))}
 	recorder := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/admin/role/add", strings.NewReader(`{"role_name":"运维","role_code":"ops"}`))
+	req := withSelf(httptest.NewRequest(http.MethodPost, "/admin/role/add", strings.NewReader(`{"role_name":"运维","role_code":"ops"}`)))
 	req.Header.Set("Content-Type", "application/json")
 	controller.AddRole(recorder, req)
 	if code := authPolicyCode(t, recorder); code != http.StatusInternalServerError {
@@ -287,16 +288,18 @@ func TestWriteEndpointsHideInfrastructureErrors(t *testing.T) {
 				return nil
 			}, "部门编码已存在"},
 		{"新增权限：查编码时数据库出错", func(s *repo.Store) http.HandlerFunc {
-			return (&PermissionController{PermissionService: service.NewAdminPermissionsService(s)}).AddPermission
-		}, "/admin/permission/add", `{"permission_name":"导出","permission_code":"report:export","permission_type":2}`, false,
+			return (&PermissionController{PermissionService: service.NewAdminPermissionsService(s), RoleService: service.NewAdminRoleService(s)}).AddPermission
+		}, "/admin/permission/add", `{"permission_name":"导出","permission_code":"report:export","permission_type":2}`, true,
 			func(mock sqlmock.Sqlmock) helper.VerificationCodeStore {
+				expectIsSuperAdmin(mock, 7, superRole) // 权限定义写入只允许超管
 				mock.ExpectQuery(sel("admin_permissions")).WillReturnError(leak)
 				return nil
 			}, ""},
 		{"新增权限：编码重复（业务拒绝）", func(s *repo.Store) http.HandlerFunc {
-			return (&PermissionController{PermissionService: service.NewAdminPermissionsService(s)}).AddPermission
-		}, "/admin/permission/add", `{"permission_name":"导出","permission_code":"report:export","permission_type":2}`, false,
+			return (&PermissionController{PermissionService: service.NewAdminPermissionsService(s), RoleService: service.NewAdminRoleService(s)}).AddPermission
+		}, "/admin/permission/add", `{"permission_name":"导出","permission_code":"report:export","permission_type":2}`, true,
 			func(mock sqlmock.Sqlmock) helper.VerificationCodeStore {
+				expectIsSuperAdmin(mock, 7, superRole) // 权限定义写入只允许超管
 				mock.ExpectQuery(sel("admin_permissions")).WillReturnRows(sqlmock.NewRows([]string{"permission_id", "permission_code", "status"}).AddRow(9, "report:export", 1))
 				return nil
 			}, "权限编码已存在"},

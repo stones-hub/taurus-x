@@ -268,8 +268,21 @@ func (s *AdminRoleService) GetRoleList(ctx context.Context, page, pageSize int, 
 	}, nil
 }
 
+// 角色管理（建 / 改 / 删 / 启停）的授权上限：
+//
+// 接口权限只回答「能不能调这个接口」，不回答「能不能动**这个**角色」。原实现里，
+// 持有 /admin/role/update 的普通管理员可以往自己所在的角色里加任意权限（权限每次
+// 查库，改完立即生效），持有 /admin/role/add 的可以造一个大权限角色再分给自己。
+// 所以四个写入口都在同一个事务里先锁定操作人、当前读授权上限（lockOperatorAuthority），
+// 非超管只能：
+//   - 新建 / 改成的权限集合 ⊆ 自己的上限；
+//   - 改、删、启停的角色，其**现有**权限 ⊆ 自己的上限（不能动比自己大的角色：
+//     改它等于改持有它的人的权力，禁用它等于把比自己大的人拉下来）。
+// 加锁顺序与用户管理一致：操作人用户行 → 操作人身份 / 上限 → 目标角色行 → 目标角色权限。
+// 死锁或锁等待超时整笔失败、整笔回滚，不做隐式重试。
+
 // AddRole 新增角色（含权限关联，事务整体提交）
-func (s *AdminRoleService) AddRole(ctx context.Context, req *dto.AddRoleRequest) error {
+func (s *AdminRoleService) AddRole(ctx context.Context, operatorID uint64, req *dto.AddRoleRequest) error {
 	if err := CheckNewRoleCode(req.RoleCode); err != nil {
 		return err
 	}
@@ -289,18 +302,19 @@ func (s *AdminRoleService) AddRole(ctx context.Context, req *dto.AddRoleRequest)
 	}
 
 	// 事务前校验权限 ID（只读，避免事务内校验失败才回滚）
-	for _, permID := range req.PermissionIDs {
-		perm, err := s.permissionRepo.FindByPermissionID(ctx, permID)
+	if err := s.checkPermissionIDsExist(ctx, req.PermissionIDs); err != nil {
+		return err
+	}
+
+	// 判定授权上限 + 建角色 + 建权限关联，任一失败整体回滚
+	return s.store.RunInTx(ctx, func(tx *repo.Tx) error {
+		auth, err := lockOperatorAuthority(ctx, tx, operatorID)
 		if err != nil {
 			return err
 		}
-		if perm == nil {
-			return helper.NewBizError("权限ID不存在")
+		if err := CheckPermissionsWithinGrant(auth.IsSuperAdmin, auth.Ceiling, req.PermissionIDs); err != nil {
+			return err
 		}
-	}
-
-	// 建角色 + 建权限关联，任一失败整体回滚
-	return s.store.RunInTx(ctx, func(tx *repo.Tx) error {
 		role := &model.AdminRole{
 			RoleName:    req.RoleName,
 			RoleCode:    req.RoleCode,
@@ -324,28 +338,24 @@ func (s *AdminRoleService) AddRole(ctx context.Context, req *dto.AddRoleRequest)
 }
 
 // UpdateRole 更新角色（名称 + 权限，事务整体提交）
-func (s *AdminRoleService) UpdateRole(ctx context.Context, req *dto.UpdateRoleRequest) error {
-	role, err := s.roleRepo.FindByRoleIDAnyStatus(ctx, req.RoleID)
-	if err != nil {
-		return err
-	}
-	if err := CheckRoleMutable(role, "修改"); err != nil {
+func (s *AdminRoleService) UpdateRole(ctx context.Context, operatorID uint64, req *dto.UpdateRoleRequest) error {
+	// 事务前校验权限 ID（只读）
+	if err := s.checkPermissionIDsExist(ctx, req.PermissionIDs); err != nil {
 		return err
 	}
 
-	// 事务前校验权限 ID（只读）
-	for _, permID := range req.PermissionIDs {
-		perm, err := s.permissionRepo.FindByPermissionID(ctx, permID)
+	// 判定 + 改名 + 删旧权限 + 加新权限，任一失败整体回滚
+	return s.store.RunInTx(ctx, func(tx *repo.Tx) error {
+		auth, _, currentPerms, err := lockMutableRole(ctx, tx, operatorID, req.RoleID, "修改")
 		if err != nil {
 			return err
 		}
-		if perm == nil {
-			return helper.NewBizError("权限ID不存在")
+		if err := CheckPermissionsWithinGrant(auth.IsSuperAdmin, auth.Ceiling, currentPerms); err != nil {
+			return err
 		}
-	}
-
-	// 改名 + 删旧权限 + 加新权限，任一失败整体回滚
-	return s.store.RunInTx(ctx, func(tx *repo.Tx) error {
+		if err := CheckPermissionsWithinGrant(auth.IsSuperAdmin, auth.Ceiling, req.PermissionIDs); err != nil {
+			return err
+		}
 		if req.RoleName != "" {
 			if err := tx.Role().UpdateByID(ctx, req.RoleID, map[string]interface{}{"role_name": req.RoleName}); err != nil {
 				return err
@@ -370,14 +380,7 @@ func (s *AdminRoleService) UpdateRole(ctx context.Context, req *dto.UpdateRoleRe
 }
 
 // DeleteRole 删除角色（系统角色不能删，绑定用户不能删；事务整体提交）
-func (s *AdminRoleService) DeleteRole(ctx context.Context, roleID uint64) error {
-	role, err := s.roleRepo.FindByRoleIDAnyStatus(ctx, roleID)
-	if err != nil {
-		return err
-	}
-	if err := CheckRoleMutable(role, "删除"); err != nil {
-		return err
-	}
+func (s *AdminRoleService) DeleteRole(ctx context.Context, operatorID, roleID uint64) error {
 	userRoles, err := s.userRoleRepo.FindByRoleID(ctx, roleID)
 	if err != nil {
 		return err
@@ -386,8 +389,15 @@ func (s *AdminRoleService) DeleteRole(ctx context.Context, roleID uint64) error 
 		return helper.NewBizError("该角色已绑定用户，无法删除")
 	}
 
-	// 删权限关联 + 删角色，任一失败整体回滚
+	// 判定 + 删权限关联 + 删角色，任一失败整体回滚
 	return s.store.RunInTx(ctx, func(tx *repo.Tx) error {
+		auth, role, currentPerms, err := lockMutableRole(ctx, tx, operatorID, roleID, "删除")
+		if err != nil {
+			return err
+		}
+		if err := CheckPermissionsWithinGrant(auth.IsSuperAdmin, auth.Ceiling, currentPerms); err != nil {
+			return err
+		}
 		rolePermissions, err := tx.RolePermission().FindByRoleID(ctx, roleID)
 		if err != nil {
 			return err
@@ -402,20 +412,59 @@ func (s *AdminRoleService) DeleteRole(ctx context.Context, roleID uint64) error 
 }
 
 // UpdateRoleStatus 更新角色状态（角色必须存在，系统角色不能改状态）
-func (s *AdminRoleService) UpdateRoleStatus(ctx context.Context, roleID uint64, status int) error {
+func (s *AdminRoleService) UpdateRoleStatus(ctx context.Context, operatorID, roleID uint64, status int) error {
 	if status != int(constants.UserStatusEnabled) && status != int(constants.UserStatusDisabled) {
 		return helper.NewBizError("状态值必须为0(禁用)或1(启用)")
 	}
-	role, err := s.roleRepo.FindByRoleIDAnyStatus(ctx, roleID)
-	if err != nil {
-		return err
-	}
 	// 原来这里直接 UPDATE，角色不存在也返回成功，系统角色也能被禁用；
 	// 禁用 super_admin 等于把整套权限体系锁死。
-	if err := CheckRoleMutable(role, "禁用或启用"); err != nil {
-		return err
+	return s.store.RunInTx(ctx, func(tx *repo.Tx) error {
+		auth, _, currentPerms, err := lockMutableRole(ctx, tx, operatorID, roleID, "禁用或启用")
+		if err != nil {
+			return err
+		}
+		// 启用一个比自己大的角色等于给持有它的人提权，禁用它等于把比自己大的人拉下来
+		if err := CheckPermissionsWithinGrant(auth.IsSuperAdmin, auth.Ceiling, currentPerms); err != nil {
+			return err
+		}
+		return tx.Role().UpdateByID(ctx, roleID, map[string]interface{}{"status": status})
+	})
+}
+
+// lockMutableRole 角色写入口的公共前置：锁操作人并当前读权力事实 → 锁目标角色行 →
+// 系统角色拒绝 → 排他锁当前读该角色现有的权限 ID。返回锁定后读到的角色行与事实，
+// 供调用方判定授权上限并继续写入。
+func lockMutableRole(ctx context.Context, tx *repo.Tx, operatorID, roleID uint64, action string) (*operatorAuthority, *model.AdminRole, []uint64, error) {
+	auth, err := lockOperatorAuthority(ctx, tx, operatorID)
+	if err != nil {
+		return nil, nil, nil, err
 	}
-	return s.roleRepo.UpdateByID(ctx, roleID, map[string]interface{}{"status": status})
+	role, err := tx.Role().LockByRoleIDAnyStatus(ctx, roleID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if err := CheckRoleMutable(role, action); err != nil {
+		return nil, nil, nil, err
+	}
+	perms, err := tx.RolePermission().LockPermissionIDsByRoleID(ctx, roleID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return auth, role, perms, nil
+}
+
+// checkPermissionIDsExist 校验这组权限 ID 都存在（只读，在事务之前做）。
+func (s *AdminRoleService) checkPermissionIDsExist(ctx context.Context, permIDs []uint64) error {
+	for _, permID := range permIDs {
+		perm, err := s.permissionRepo.FindByPermissionID(ctx, permID)
+		if err != nil {
+			return err
+		}
+		if perm == nil {
+			return helper.NewBizError("权限ID不存在")
+		}
+	}
+	return nil
 }
 
 // ==================== 用户角色 ====================
@@ -510,7 +559,10 @@ func (s *AdminRoleService) GetUserRolesAndPermissions(ctx context.Context, userI
 //   - 角色变更保护：非超管不能增删受保护角色，既包括「给自己或别人加超管」，
 //     也包括「把别人的超管摘掉」（CheckRoleAssignmentAllowed）；
 //   - 角色状态保护：不能新增已禁用的角色，但目标已经持有的禁用角色可以原样保留
-//     （CheckRoleStatusAssignable）。
+//     （CheckRoleStatusAssignable）；
+//   - 授权上限：非超管只能管理权限不超过自己的账号（guardUserWrite），本次增删的
+//     角色也不得超出自己的权限（checkRoleChangeWithinGrant）—— 否则「把一个权限更大的
+//     普通角色分给自己」就是横向提权。
 //
 // 本方法是整体替换语义：roleIDs 为空表示清空该用户的角色关联。
 // 调用方若想表达「本次不动角色」，不要传空切片，而是干脆不调它
@@ -538,6 +590,9 @@ func (s *AdminRoleService) UpdateUserRoles(ctx context.Context, operatorID, user
 			return err
 		}
 		if err := CheckRoleStatusAssignable(g.TargetRoleFacts, next); err != nil {
+			return err
+		}
+		if err := checkRoleChangeWithinGrant(ctx, tx, g, g.TargetRoleFacts, next); err != nil {
 			return err
 		}
 		return replaceUserRolesTx(ctx, tx, userID, roleIDs)

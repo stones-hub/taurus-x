@@ -31,3 +31,37 @@ func (r repoSet) RolePermission() *AdminRolePermissionsRepository {
 func (r *AdminRolePermissionsRepository) ListByPermissionID(ctx context.Context, permissionID uint64) ([]model.AdminRolePermissions, error) {
 	return r.findBy(ctx, "permission_id = ?", permissionID)
 }
+
+// PermissionIDsByRoleIDsForShare 加锁当前读这组角色名下的全部权限 ID（不看角色 / 权限状态，
+// 可能有重复）。用于授权上限判定里「被衡量的一侧」：目标账号持有的角色、本次增删的角色。
+//
+// FOR SHARE：判定依据必须是当前读，并挡住判定到写入之间有人改这些角色的权限。
+// roleIDs 为空时不发语句（IN () 不是合法 SQL）。
+func (r *AdminRolePermissionsRepository) PermissionIDsByRoleIDsForShare(ctx context.Context, roleIDs []uint64) ([]uint64, error) {
+	if len(roleIDs) == 0 {
+		return nil, nil
+	}
+	rows, err := r.findLocking(ctx, lockForShare, "role_id IN ?", roleIDs)
+	if err != nil {
+		return nil, err
+	}
+	return permissionIDsOf(rows), nil
+}
+
+// LockPermissionIDsByRoleID 加排他锁当前读某个角色名下的全部权限 ID。
+// 用于「改 / 删 / 启停这个角色」：本事务接下来要改这些行（或这个角色），用排他锁。
+func (r *AdminRolePermissionsRepository) LockPermissionIDsByRoleID(ctx context.Context, roleID uint64) ([]uint64, error) {
+	rows, err := r.findLocking(ctx, lockForUpdate, "role_id = ?", roleID)
+	if err != nil {
+		return nil, err
+	}
+	return permissionIDsOf(rows), nil
+}
+
+func permissionIDsOf(rows []model.AdminRolePermissions) []uint64 {
+	ids := make([]uint64, 0, len(rows))
+	for _, rp := range rows {
+		ids = append(ids, rp.PermissionID)
+	}
+	return ids
+}

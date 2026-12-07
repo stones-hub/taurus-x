@@ -355,3 +355,68 @@ func TestCheckRoleStatusAssignable_NoSuperAdminExemption(t *testing.T) {
 		t.Fatal("新增已禁用的角色必须被拒绝，不分操作人身份")
 	}
 }
+
+// TestCheckPermissionsWithinGrant 授权上限：非超管只能授出自己上限以内的权限，超管不受限。
+func TestCheckPermissionsWithinGrant(t *testing.T) {
+	ceiling := map[uint64]bool{201: true, 204: true}
+	cases := []struct {
+		name    string
+		super   bool
+		perms   []uint64
+		wantErr bool
+	}{
+		{"上限以内", false, []uint64{201, 204}, false},
+		{"空集合", false, nil, false},
+		{"超出一条", false, []uint64{201, 243}, true},
+		{"超管不受限", true, []uint64{243, 999}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := CheckPermissionsWithinGrant(tc.super, ceiling, tc.perms)
+			if tc.wantErr {
+				if !errors.Is(err, ErrForbidden) {
+					t.Fatalf("超出上限必须是越权错误（403），实际 %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("不应拒绝，实际 %v", err)
+			}
+		})
+	}
+	// 非超管的上限为空（nil）时一条都授不出
+	if err := CheckPermissionsWithinGrant(false, nil, []uint64{201}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("空上限应拒绝任何授权，实际 %v", err)
+	}
+}
+
+// TestRoleDelta 只衡量本次新增或移除的角色，保留不动的不算。
+func TestRoleDelta(t *testing.T) {
+	f := func(ids ...uint64) []RoleFact {
+		out := make([]RoleFact, 0, len(ids))
+		for _, id := range ids {
+			out = append(out, RoleFact{RoleID: id})
+		}
+		return out
+	}
+	got := RoleDelta(f(3, 5), f(5, 7, 7))
+	if len(got) != 2 || got[0] != 3 || got[1] != 7 {
+		t.Fatalf("新增 7、移除 3，应得 [3 7]，实际 %v", got)
+	}
+	if got := RoleDelta(f(3), f(3)); len(got) != 0 {
+		t.Fatalf("角色不变时不应有增删，实际 %v", got)
+	}
+}
+
+// TestForbiddenMessage 带具体说明的越权错误仍然是越权（403），文案用它自己的。
+func TestForbiddenMessage(t *testing.T) {
+	if !errors.Is(ErrBeyondGrant, ErrForbidden) || !errors.Is(ErrSuperAdminOnly, ErrForbidden) {
+		t.Fatal("ErrBeyondGrant / ErrSuperAdminOnly 必须能被 errors.Is(ErrForbidden) 识别，否则不会回 403")
+	}
+	if ForbiddenMessage(ErrBeyondGrant) == ErrForbidden.Error() {
+		t.Error("ErrBeyondGrant 应带具体说明")
+	}
+	if got := ForbiddenMessage(ErrForbidden); got != ErrForbidden.Error() {
+		t.Errorf("普通越权沿用通用文案，实际 %q", got)
+	}
+}

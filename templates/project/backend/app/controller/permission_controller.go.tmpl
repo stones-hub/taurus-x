@@ -7,12 +7,40 @@ import (
 	"github.com/google/wire"
 
 	"{{ .Module }}/app/dto"
+	"{{ .Module }}/app/middleware"
 	"{{ .Module }}/app/service"
 )
 
 // PermissionController 权限管理控制器
 type PermissionController struct {
 	PermissionService *service.AdminPermissionsService
+	// RoleService 用于「仅超管」判定：权限定义的写入只允许启用中的超级管理员执行
+	RoleService *service.AdminRoleService
+}
+
+// requireSuperAdmin 权限定义的写入（增 / 改 / 删 / 启停 / 定性）只允许超级管理员。
+//
+// 改权限定义等于改**所有人**的授权：例如把一条自己持有的普通权限的 path 改成
+// 「分配角色」接口，就凭空拿到了那个接口；禁用某条权限会让持有它的所有人同时失权。
+// 这不是「能不能调这个接口」能回答的问题，所以在接口权限之外再要求操作人是超管
+// （与接口权限中间件同一时机判定：请求开始时查库，不缓存）。
+// 判定失败、查不出身份一律拒绝（fail closed）。
+func (c *PermissionController) requireSuperAdmin(w http.ResponseWriter, r *http.Request) bool {
+	operatorID, ok := middleware.CurrentUserIDFromJWT(r)
+	if !ok {
+		Fail(w, http.StatusUnauthorized, "未授权访问")
+		return false
+	}
+	isSuper, err := c.RoleService.IsUserSuperAdmin(r.Context(), operatorID)
+	if err != nil {
+		FailByError(w, err)
+		return false
+	}
+	if !isSuper {
+		FailByError(w, service.ErrSuperAdminOnly)
+		return false
+	}
+	return true
 }
 
 // PermissionControllerSet wire provider set
@@ -53,6 +81,9 @@ func (c *PermissionController) GetPermissionTree(w http.ResponseWriter, r *http.
 
 // AddPermission 新增权限
 func (c *PermissionController) AddPermission(w http.ResponseWriter, r *http.Request) {
+	if !c.requireSuperAdmin(w, r) {
+		return
+	}
 	var req dto.AddPermissionRequest
 	if !BindJSON(w, r, &req) {
 		return
@@ -73,6 +104,9 @@ func (c *PermissionController) AddPermission(w http.ResponseWriter, r *http.Requ
 
 // UpdatePermission 更新权限
 func (c *PermissionController) UpdatePermission(w http.ResponseWriter, r *http.Request) {
+	if !c.requireSuperAdmin(w, r) {
+		return
+	}
 	var req dto.UpdatePermissionRequest
 	if !BindJSON(w, r, &req) {
 		return
@@ -90,6 +124,9 @@ func (c *PermissionController) UpdatePermission(w http.ResponseWriter, r *http.R
 
 // DeletePermission 删除权限
 func (c *PermissionController) DeletePermission(w http.ResponseWriter, r *http.Request) {
+	if !c.requireSuperAdmin(w, r) {
+		return
+	}
 	var req dto.PermissionIDRequest
 	if !BindJSON(w, r, &req) {
 		return
@@ -107,6 +144,9 @@ func (c *PermissionController) DeletePermission(w http.ResponseWriter, r *http.R
 
 // UpdatePermissionStatus 更新权限状态（开关）
 func (c *PermissionController) UpdatePermissionStatus(w http.ResponseWriter, r *http.Request) {
+	if !c.requireSuperAdmin(w, r) {
+		return
+	}
 	var req dto.UpdatePermissionStatusRequest
 	if !BindJSON(w, r, &req) {
 		return
@@ -124,6 +164,9 @@ func (c *PermissionController) UpdatePermissionStatus(w http.ResponseWriter, r *
 
 // UpdatePermissionIsSystem 更新是否系统权限（开关）
 func (c *PermissionController) UpdatePermissionIsSystem(w http.ResponseWriter, r *http.Request) {
+	if !c.requireSuperAdmin(w, r) {
+		return
+	}
 	var req dto.UpdatePermissionIsSystemRequest
 	if !BindJSON(w, r, &req) {
 		return

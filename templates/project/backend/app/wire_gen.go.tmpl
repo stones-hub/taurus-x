@@ -37,10 +37,11 @@ func buildInjector() (*Injector, func(), error) {
 		LoginLogService: adminLoginLogService,
 	}
 	adminPermissionsService := service.NewAdminPermissionsService(store)
+	adminRoleService := service.NewAdminRoleService(store)
 	permissionController := &controller.PermissionController{
 		PermissionService: adminPermissionsService,
+		RoleService:       adminRoleService,
 	}
-	adminRoleService := service.NewAdminRoleService(store)
 	roleController := &controller.RoleController{
 		RoleService: adminRoleService,
 	}

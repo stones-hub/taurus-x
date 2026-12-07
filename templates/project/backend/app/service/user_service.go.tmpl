@@ -176,6 +176,9 @@ func (s *AdminUserService) AddUser(ctx context.Context, operatorID uint64, req *
 		if err := CheckRoleStatusAssignable(nil, next); err != nil {
 			return err
 		}
+		if err := checkRoleChangeWithinGrant(ctx, tx, guard, nil, next); err != nil {
+			return err
+		}
 		if err := tx.User().Create(ctx, user); err != nil {
 			return err
 		}
@@ -198,8 +201,9 @@ func (s *AdminUserService) AddUser(ctx context.Context, operatorID uint64, req *
 //  1. 锁定操作人与目标的用户行、当前读身份、目标存在性（guardUserWrite，
 //     非超管不得编辑超管账号）；
 //  2. 若本次要改角色（req.RolesProvided()），再校验角色变更许可
-//     （CheckRoleAssignmentAllowed：非超管不得增删受保护角色）与角色状态
-//     （CheckRoleStatusAssignable：不得新增已禁用角色，已持有的可保留）；
+//     （CheckRoleAssignmentAllowed：非超管不得增删受保护角色）、角色状态
+//     （CheckRoleStatusAssignable：不得新增已禁用角色，已持有的可保留）与授权上限
+//     （checkRoleChangeWithinGrant：非超管增删的角色不得超出自己的权限）；
 //  3. 以上全过，才写资料 / 密码 / 角色。
 //
 // 角色是**选择性更新**：`role_ids` 缺失或为 null 时完全不碰 admin_user_roles
@@ -259,6 +263,9 @@ func (s *AdminUserService) UpdateUser(ctx context.Context, operatorID uint64, re
 				return err
 			}
 			if err := CheckRoleStatusAssignable(g.TargetRoleFacts, nextFacts); err != nil {
+				return err
+			}
+			if err := checkRoleChangeWithinGrant(ctx, tx, g, g.TargetRoleFacts, nextFacts); err != nil {
 				return err
 			}
 		}
