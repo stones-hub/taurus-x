@@ -30,7 +30,7 @@
 | consul | 服务注册发现；compose 内置的 Consul 是 dev 模式、无 ACL，宿主端口只绑 127.0.0.1，只适合联调 | `autoload/consul/` |
 {{- end }}
 {{- if .Has.opentelemetry }}
-| opentelemetry | 链路追踪 / 指标上报；默认关闭，collector 不在 compose 内，需自备后填地址打开 | `autoload/otel/` |
+| opentelemetry | 链路追踪的上报通道：只初始化 provider 并注册 tracer，**不会自动给 HTTP 请求打点**，业务里用 `otelemetry.GetTracer("http-server")` 自己创建 span，不写就没有数据；默认关闭，collector 不在 compose 内，需自备后设 `OTEL_ENDPOINT`、`OTEL_ENABLE=true`（Docker 下在 compose 的 app `environment` 加这两行） | `autoload/otel/` |
 {{- end }}
 {{- if .Has.tcp }}
 | tcp | TCP 长连接服务（8081）；默认关闭，注册好 handler 后打开 `TCP_ENABLE` | `autoload/tcp/` |
@@ -362,7 +362,7 @@ cd /data/app/backend && sudo -u <运行用户> ./build/{{ .ProjectName }} -confi
 
 - 以运行用户启动，**不要改成 root**；工作目录是 `/data/app/backend`，命令 `/data/app/backend/build/{{ .ProjectName }} -config ./config -env .env.local`；异常退出自动重启，标准输出写到 `backend/logs/` 下单独的文件。
 - 停止时先发 SIGTERM，**停止等待不少于 45 秒**再强杀：supervisor `stopwaitsecs=45`（默认只等 10 秒，必须改）、systemd `TimeoutStopSec=45`、launchd `ExitTimeOut` 为 `45`。程序优雅退出最坏约 37.7 秒（第十一节「优雅退出」），等待太短会丢日志、断在途请求。
-- macOS 作服务器时还要关闭自动睡眠，launchd 用 `UserName` 指定运行用户；开机时 MySQL / Redis 未就绪程序会退出，由守护工具重试。
+- macOS 作服务器时还要关闭自动睡眠，launchd 用 `UserName` 指定运行用户；开机时依赖未就绪的表现不同：Redis 连不上程序立即退出，由守护工具重试；MySQL 连不上时程序自己每 15 秒重连一次、最多 10 次（约 2 分 15 秒，期间进程在但端口不通、`/health` 无响应），仍连不上才退出交给守护工具（次数与间隔见 `backend/config/autoload/db/db.yaml` 的 `max_retries` / `retry_delay`）。
 
 ### 6.3 反向代理、HTTPS 与按 IP 限制后台访问
 

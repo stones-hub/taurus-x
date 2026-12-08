@@ -24,6 +24,10 @@ consul:
     name: "{{ .ProjectName }}"
     id: "${CONSUL_SERVICE_ID:{{ .ProjectName }}-1}"
     tags: ["http"]
+    # 注册进 Consul 的本服务地址，下面的健康检查也用它：必须是 **Consul 和调用方能访问到** 的地址。
+    # 默认 127.0.0.1 只适用于 Consul agent 与本服务在同一台主机；Docker 下 compose 已设为服务名 app，
+    # 其它情况（Consul 在别的主机 / 容器）用 CONSUL_SERVICE_ADDRESS 改成本机的可达地址，
+    # 否则健康检查失败，deregister_after 之后服务会被 Consul 摘除。
     address: "${CONSUL_SERVICE_ADDRESS:127.0.0.1}"
     port: ${SERVER_PORT:9080}
     meta: { version: "v0.0.1", type: "http" }

@@ -192,6 +192,10 @@ services:
       # consul（服务注册发现）
       CONSUL_ENABLE: "true"
       CONSUL_ADDRESS: consul:8500
+      # 注册到 Consul 的本服务地址：Consul 按它做健康检查，其它服务按它来调用。
+      # 配置默认值 127.0.0.1 在容器里指向 Consul 容器自己，健康检查必然失败、60 秒后服务被摘除，
+      # 所以这里写 compose 服务名（同一网络内可解析）。跨主机调用时改成调用方能访问到的地址。
+      CONSUL_SERVICE_ADDRESS: app
 {{- end }}
 {{- if .Has.opentelemetry }}
       # opentelemetry（默认关闭，填好 collector 地址后再打开）

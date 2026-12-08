@@ -144,6 +144,7 @@ v0.8.0 修复了一个**高危越权**：旧版本生成的项目里，持有「
 | 前端刷新跨标签页串行、过滤 ResizeObserver 告警 | 前端 `store/session.ts`、`store/auth.ts`、`utils/frontError.ts` | 可选 |
 | MySQL root 只允许容器内登录 | `docker-compose.yml` 的 `MYSQL_ROOT_HOST`（只对新数据卷生效，已有库按生成项目 README「已知风险与待办 → 安全」第 6 条删除 `root@'%'`） | 建议 |
 | Go 标准库漏洞 GO-2026-6859（`net/http` 的 HTTP/1 服务端可被打崩，Go 1.27.3 受影响） | 把 Go 升到 1.27.4：`backend/go.mod`、`scripts/loadtest/go.mod`、`scripts/sbomcheck/go.mod` 的 `go` 行，`Dockerfile` 的 `golang:1.27.4-alpine`，构建机的 Go 一并升级后重新构建 | **必须** |
+| 选了 consul 且用 Docker 部署：注册地址是 `127.0.0.1`，Consul 健康检查失败，约 60 秒后服务被摘除 | `docker-compose.yml` 的 app `environment` 加 `CONSUL_SERVICE_ADDRESS: app`，然后按生成项目 README 6.1 重建 app 容器使其生效 | **必须**（未选 consul 可忽略） |
 
 升级后行为上的变化，需要提前告知使用者：
 

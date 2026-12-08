@@ -3319,6 +3319,11 @@ func assertUnselectedAbsent(t *testing.T, outDir string, selected []string) {
 			if !strings.Contains(compose, marker) {
 				t.Errorf("选中的组件 %s 未出现在 docker-compose.yml 中（缺 %s）", c.Name, marker)
 			}
+			// Consul 按注册地址做健康检查：容器里沿用配置默认的 127.0.0.1 指向 Consul 容器自己，
+			// 检查必然失败、deregister_after 后服务被摘除（实测 60 秒后从 Consul 消失）。
+			if c.Name == "consul" && !strings.Contains(compose, "CONSUL_SERVICE_ADDRESS: app") {
+				t.Error("docker-compose.yml 缺 CONSUL_SERVICE_ADDRESS: app：容器里注册 127.0.0.1 会被 Consul 判为不健康并摘除")
+			}
 			if expose := optionalExposePorts[c.Name]; expose != "" && !strings.Contains(dockerfile, expose) {
 				t.Errorf("选中的组件 %s 未在 Dockerfile 暴露端口（缺 %q）", c.Name, expose)
 			}
