@@ -77,7 +77,7 @@ go install github.com/stones-hub/taurus-x@latest
 要固定版本时写明版本号，所有版本见 [Releases](https://github.com/stones-hub/taurus-x/releases)：
 
 ```bash
-go install github.com/stones-hub/taurus-x@v0.7.0
+go install github.com/stones-hub/taurus-x@v0.8.0
 ```
 
 ### 4.2 确认安装
@@ -111,7 +111,7 @@ go build -o /tmp/taurusx-bin/taurus-x .
 
 ```bash
 go install github.com/stones-hub/taurus-x@latest
-go install github.com/stones-hub/taurus-x@v0.7.0
+go install github.com/stones-hub/taurus-x@v0.8.0
 taurus-x version
 ```
 
@@ -129,6 +129,28 @@ GOPROXY=direct go install github.com/stones-hub/taurus-x@latest
 - 想把新版本的改进带到已有项目：先读该版本的 Release 说明；用新版本在**一个新的空目录**里，以相同的项目名、module 和组件生成一份对照项目；用比较工具（例如 `diff -ru 旧项目目录 对照项目目录`）逐项查看差异，人工挑选需要的改动迁移到已有项目；最后在已有项目里按它自己 README 的「更新与失败处理」发布。
 - **不要往已有项目目录里重新生成**（生成器本来就拒绝非空目录），也不要用对照项目整体覆盖已有目录：会冲掉你的业务代码、配置和 Wire 生成文件。
 - 对照项目的 `scripts/sql/init.sql` 里是另一个随机初始管理员散列，只用于新库，不要拿它去导入或覆盖已有数据库。
+
+### 5.4 v0.8.0 升级说明（用 v0.7.0 及更早版本生成的项目必读）
+
+v0.8.0 修复了一个**高危越权**：旧版本生成的项目里，持有「分配角色」接口权限的普通管理员可以把权限比自己大的普通角色分给自己，持有「修改角色」接口权限的可以往自己所在的角色里加权限，并且立即生效。**升级脚手架不会修复已有项目**，按 5.3 的方法生成对照项目后，至少迁移下面第一组改动。本版本没有数据库结构变更，`init.sql` 不需要执行任何增量。
+
+迁移时各组改动对应的文件（均在 `backend/app/` 下，前端在 `frontend/src/` 下，对应的测试文件一并迁移）：
+
+| 改动 | 文件 | 必要性 |
+|---|---|---|
+| 授权上限（防横向提权） | `service/role_guard.go`、`service/user_guard.go`、`service/role_service.go`、`service/user_service.go`、`controller/role_controller.go`、`controller/permission_controller.go`、`controller/common.go`、`repo/admin_role_permission_repo.go`、`repo/admin_role_repo.go`、`repo/admin_user_role_repo.go`、`wire_gen.go` | **必须** |
+| 数据库卡住时登录限时、断开不丢登录日志、访问 / 操作日志合批写库 | `controller/auth_controller.go`、`service/auth_service.go`、`middleware/request_log_queue.go`、`middleware/access_log.go`、`middleware/operation_log.go`；`.env` 的 `DB_DSN` 补 `&timeout=10s&readTimeout=30s&writeTimeout=30s` | 强烈建议 |
+| 登录防账号枚举、拒绝新旧密码相同 | `service/auth_service.go`、`helper/crypto.go`、`controller/auth_controller.go`；前端 `views/profile/index.vue` | 建议 |
+| 前端刷新跨标签页串行、过滤 ResizeObserver 告警 | 前端 `store/session.ts`、`store/auth.ts`、`utils/frontError.ts` | 可选 |
+| MySQL root 只允许容器内登录 | `docker-compose.yml` 的 `MYSQL_ROOT_HOST`（只对新数据卷生效，已有库按生成项目 README「已知风险与待办 → 安全」第 6 条删除 `root@'%'`） | 建议 |
+
+升级后行为上的变化，需要提前告知使用者：
+
+- 非超级管理员只能授予、管理**不超过自己权限**的角色和账号，超出回 403「超出你自己的权限范围」；原来靠「分配角色 / 修改角色」接口权限给自己或他人加权的操作会被拒绝。修改角色权限、启停角色时，持有该角色的账号也必须都在操作人权限之内。
+- 删除角色时「是否已绑定用户」改在事务内加锁检查：旧版本与并发的分配角色同时发生时会留下指向已删除角色的关联行，升级后建议执行 `SELECT ur.* FROM admin_user_roles ur LEFT JOIN admin_roles r ON r.role_id = ur.role_id WHERE r.role_id IS NULL` 检查，有结果时按业务确认后删除。
+- 权限定义（新增 / 修改 / 删除 / 启停权限）只允许超级管理员。
+- 禁用账号在密码错误时提示「用户名或密码错误」，密码正确才提示「账号状态非法」；自助改密不能把新密码设成与原密码相同。
+- 数据库卡住时登录约 8 秒内回 503，不再一直挂起。
 
 ## 6. 生成项目
 
