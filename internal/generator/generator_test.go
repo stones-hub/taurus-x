@@ -633,6 +633,18 @@ func assertShutdownOrchestration(t *testing.T, outDir string, selected []string)
 		if !containsAll(tcpYAML, []string{"被 app 直接或间接导入的包（例如 app/hooks）", "只被 main 导入的包", "启动照常成功", "回退到组件自带的 default"}) || strings.Contains(tcpYAML, "启动会因为找不到 handler 失败") {
 			t.Error("tcp.yaml 应说明 handler 必须在被 app 导入的包初始化期间注册、太晚注册或未注册静默回退 default")
 		}
+		// 真实收发测试确认的库行为：每条消息全文进标准输出、超限消息丢弃不回复、超速延后不丢
+		for name, text := range map[string]string{"tcp.yaml": tcpYAML, "README.md": readme} {
+			if !containsAll(text, []string{"完整内容", "标准输出", "敏感内容", "max_message_size", "rate_limiter"}) {
+				t.Errorf("%s 应说明 TCP 组件把消息全文写进标准输出，以及超限 / 超速消息的处理方式", name)
+			}
+		}
+	}
+	if contains(selected, "grpc") {
+		grpcYAML := readFile(t, filepath.Join(backend, "config", "autoload", "grpc", "grpc.yaml"))
+		if !containsAll(grpcYAML, []string{"StartHook()", "taurus.Container.GRPC", "srv.Server()", "必须判空", "不会生效", "10MB"}) {
+			t.Error("grpc.yaml 应说明 service 在 StartHook 里注册到 srv.Server()、要判空、库的注册表不生效")
+		}
 	}
 }
 

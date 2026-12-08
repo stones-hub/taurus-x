@@ -1,6 +1,17 @@
 grpc:
   # 默认关闭：选了 grpc 组件只代表代码和依赖就绪，
   # 注册完自己的 service 再把 GRPC_ENABLE 设为 true。
+  #
+  # 注册方法：在 app/hooks/hook.go 的 StartHook() 里，用 protoc 生成的 RegisterXxxServer 注册到底层 server：
+  #
+  #     if srv := taurus.Container.GRPC; srv != nil {          // grpc.enable=false 时为 nil，必须判空
+  #         pb.RegisterOrderServer(srv.Server(), &orderService{})
+  #     }
+  #
+  # StartHook 在组件初始化之后、开始监听之前执行，正好满足 gRPC「先注册、后 Serve」的要求；
+  # 写到更晚的地方（例如请求处理里）会 panic。组件库的 grpcserver.RegisterService 注册表
+  # 生成的项目**没有使用**，往里注册不会生效。健康检查服务（grpc.health.v1.Health）已自动注册。
+  # 单条消息收发上限为 10MB（组件库固定值），超过返回 ResourceExhausted。
   enable: ${GRPC_ENABLE:false}
 
   address: "${GRPC_ADDRESS::50051}"     # 独立监听端口，与 HTTP 一起启动、一起优雅关闭
