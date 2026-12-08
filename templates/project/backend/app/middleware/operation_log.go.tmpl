@@ -30,12 +30,22 @@ func getOperationLogRepo() *repo.OperationLogRepository {
 // operationLogFile 全局操作日志文件（按天分割，logs/operation-YYYY-MM-DD.log）
 var operationLogFile = helper.NewDailyLogFile("logs", "operation")
 
-// persistOperationLog 落库 + 落文件，由请求日志队列的 worker 调用；返回落库错误。
+// insertOperationLogs 一次写入多条操作日志（一条多值 INSERT、一次提交），由请求日志队列的 worker 调用。
 // 声明成变量是为了测试能替换掉真实数据库。
-var persistOperationLog = func(ctx context.Context, entry *model.OperationLog) error {
-	err := getOperationLogRepo().Create(ctx, entry)
-	operationLogFile.Write(formatOperationLine(entry))
-	return err
+var insertOperationLogs = func(ctx context.Context, entries []model.OperationLog) error {
+	return getOperationLogRepo().CreateBatch(ctx, entries)
+}
+
+// operationLogBatcher 操作日志的合批写入器（见 requestLogBatcher）：库合批写，文件每条一行。
+var operationLogBatcher = &requestLogBatcher{
+	insert: func(ctx context.Context, entries []any) error {
+		rows := make([]model.OperationLog, len(entries))
+		for i, entry := range entries {
+			rows[i] = *entry.(*model.OperationLog)
+		}
+		return insertOperationLogs(ctx, rows)
+	},
+	file: func(entry any) { operationLogFile.Write(formatOperationLine(entry.(*model.OperationLog))) },
 }
 
 // OperationLogMiddleware 操作日志中间件：记录写操作（POST/PUT/PATCH/DELETE）
@@ -91,9 +101,7 @@ func OperationLogMiddleware() func(next http.Handler) http.Handler {
 				ErrorMsg:     "",
 				CreatedAt:    time.Now(),
 			}
-			enqueueRequestLog(requestLogJob{kind: "操作日志", write: func(ctx context.Context) error {
-				return persistOperationLog(ctx, entry)
-			}})
+			enqueueRequestLog(requestLogJob{kind: "操作日志", batch: operationLogBatcher, entry: entry})
 		})
 	}
 }

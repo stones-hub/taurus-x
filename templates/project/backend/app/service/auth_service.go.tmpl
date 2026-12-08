@@ -108,7 +108,8 @@ func (s *AuthService) PasswordLogin(ctx context.Context, account, password strin
 		if errors.As(err, &rejected) {
 			return nil, 0, err
 		}
-		return nil, 0, fmt.Errorf("%w: %v", ErrLoginBackend, err)
+		// 两个都用 %w：调用方要能区分「数据库超过登录预算」（回 503）与其它基础设施错误
+		return nil, 0, fmt.Errorf("%w: %w", ErrLoginBackend, err)
 	}
 
 	// 散列升级放在事务**提交之后**、单独一条语句里，有两个原因：

@@ -229,3 +229,59 @@ func TestRefreshJWTTokenDoneContextIssuesNoCookie(t *testing.T) {
 		})
 	}
 }
+
+// TestLoginBackendHangReturns503WithinBudget 数据库卡住（不报错、不返回）时，登录在预算内回 503，
+// 不再挂到客户端放弃（E2E 实测：docker pause MySQL 后登录挂住 >60s，占满连接池）。
+// 内部错误不回显、不下发 Cookie，登录日志照常尝试记「登录服务异常」。
+func TestLoginBackendHangReturns503WithinBudget(t *testing.T) {
+	authPolicyConfig(t, false)
+	previous := loginBackendTimeout
+	loginBackendTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { loginBackendTimeout = previous })
+
+	database, mock := newMockDB(t)
+	repoStore := repo.NewStoreWithDB(database)
+	controller := &AuthController{AuthService: service.NewAuthService(repoStore), LoginLogService: service.NewAdminLoginLogService(repoStore)}
+	mock.ExpectBegin().WillDelayFor(time.Minute) // 模拟库卡住：sqlmock 会在 ctx 结束时返回
+	mock.ExpectExec("INSERT INTO `admin_user_login_logs`").
+		WithArgs(0, sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), service.LoginStatusFailure, "登录服务异常", sqlmock.AnyArg()).
+		WillReturnResult(sqlmock.NewResult(1, 1))
+
+	start := time.Now()
+	recorder := httptest.NewRecorder()
+	controller.Login(recorder, authPolicyRequest("/auth/login", policyLoginBody(t, "policy-password-0001"), ""))
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("登录没有在预算内返回：耗时 %v", elapsed)
+	}
+	if got := authPolicyCode(t, recorder); got != http.StatusServiceUnavailable {
+		t.Fatalf("数据库超过登录预算应回 503，实际 %d：%s", got, recorder.Body.String())
+	}
+	if len(recorder.Result().Cookies()) != 0 {
+		t.Fatal("登录失败却下发了 Cookie")
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestLoginAuditSurvivesClientDisconnect 客户端断开（请求 context 已取消）后，登录日志仍然写入：
+// 猜密码的脚本拿到结果就断开，失败登录的审计记录不能因此丢失（E2E 实测出现过
+// 「登录日志写入失败: context canceled」）。
+func TestLoginAuditSurvivesClientDisconnect(t *testing.T) {
+	database, mock := newMockDB(t)
+	repoStore := repo.NewStoreWithDB(database)
+	controller := &AuthController{AuthService: service.NewAuthService(repoStore), LoginLogService: service.NewAdminLoginLogService(repoStore)}
+	mock.ExpectQuery("SELECT .* FROM `admin_users`").WillReturnRows(sqlmock.NewRows([]string{"user_id"}).AddRow(7))
+	mock.ExpectExec("INSERT INTO `admin_user_login_logs`").
+		WithArgs(7, sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), service.LoginStatusFailure, "用户名或密码错误", sqlmock.AnyArg()).
+		WillReturnResult(sqlmock.NewResult(1, 1))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // 客户端已断开
+	req := authPolicyRequest("/auth/login", nil, "").WithContext(ctx)
+	controller.recordLoginFailureByName(req, "policy-user", "用户名或密码错误")
+
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("客户端断开后登录日志没有写入: %v", err)
+	}
+}

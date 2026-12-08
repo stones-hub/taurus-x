@@ -1,11 +1,13 @@
 package controller
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"time"
 
 	"github.com/google/wire"
 
@@ -20,6 +22,26 @@ import (
 type AuthController struct {
 	AuthService     *service.AuthService
 	LoginLogService *service.AdminLoginLogService
+}
+
+// 两个预算声明成变量只为测试能缩短，业务代码不要改它们。
+var (
+	// loginBackendTimeout 登录凭证校验（一个短事务 + 一次 bcrypt）的数据库预算。
+	//
+	// 不设预算时 MySQL 卡住（未断开，例如磁盘挂起、锁等待）会让登录请求一直挂到客户端放弃，
+	// 期间占着连接池，请求越堆越多。会话校验早有 2 秒期限、回 503；登录对齐这个行为。
+	// DSN 里的 readTimeout 是第二道兜底（用户自己写的 DSN 可能没带）。
+	loginBackendTimeout = 5 * time.Second
+	// loginAuditTimeout 登录日志 / 最后登录信息写入的预算。
+	//
+	// 这两笔写入**脱离请求取消**：客户端断开（尤其是猜密码的脚本拿到失败就断）时
+	// 失败登录的审计记录也必须留下；但仍有上限，库卡住时不会把请求无限拖住。
+	loginAuditTimeout = 3 * time.Second
+)
+
+// loginAuditContext 登录审计写入用的 context：继承请求里的值、不继承取消，带独立期限。
+func loginAuditContext(r *http.Request) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(r.Context()), loginAuditTimeout)
 }
 
 // AuthControllerSet wire provider set
@@ -51,18 +73,27 @@ func (c *AuthController) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, authVersion, err := c.AuthService.PasswordLogin(r.Context(), req.Username, req.Password)
+	verifyCtx, cancelVerify := context.WithTimeout(r.Context(), loginBackendTimeout)
+	user, authVersion, err := c.AuthService.PasswordLogin(verifyCtx, req.Username, req.Password)
+	// 以预算本身是否到期为准，不依赖驱动 / ORM 把 context 错误原样包进错误链
+	verifyTimedOut := errors.Is(verifyCtx.Err(), context.DeadlineExceeded)
+	cancelVerify()
 	if errors.Is(err, service.ErrLoginBackend) {
 		// 数据库等内部错误只进服务端日志，不回给客户端，也不写进管理端可见的登录日志。
 		log.Printf("登录校验失败: %v\n", err)
 		c.recordLogin(r, 0, service.LoginStatusFailure, "登录服务异常")
+		if verifyTimedOut {
+			// 数据库在预算内没有响应：与会话存储不可用一样回 503，客户端可以稍后重试
+			Fail(w, http.StatusServiceUnavailable, service.ErrLoginBackend.Error())
+			return
+		}
 		Fail(w, http.StatusInternalServerError, service.ErrLoginBackend.Error())
 		return
 	}
 	if err != nil {
 		// 账号不存在时归属到 user_id=0，日志仍然要留：
 		// 「某个 IP 在猜不存在的账号」本身就是要观测的信号。
-		c.recordLogin(r, c.AuthService.LookupUserIDByUsername(r.Context(), req.Username), service.LoginStatusFailure, err.Error())
+		c.recordLoginFailureByName(r, req.Username, err.Error())
 		Fail(w, http.StatusUnauthorized, err.Error())
 		return
 	}
@@ -105,7 +136,10 @@ func (c *AuthController) Login(w http.ResponseWriter, r *http.Request) {
 	// IP 取法与登录日志一致（middleware.ClientIP，遵守 trusted_proxies）；失败只记日志，不影响登录。
 	// 写入成功时响应里的最后登录信息就是本次的时间和 IP；写入失败时保留读到的上一次的值，
 	// 与数据库里的实际内容一致（数据库没更新，就不在响应里假装更新了）。
-	if at, ip, err := c.AuthService.RecordLastLogin(r.Context(), user.UserID, middleware.ClientIP(r)); err != nil {
+	auditCtx, cancelAudit := loginAuditContext(r)
+	at, ip, err := c.AuthService.RecordLastLogin(auditCtx, user.UserID, middleware.ClientIP(r))
+	cancelAudit()
+	if err != nil {
 		log.Printf("更新最后登录信息失败: %v\n", err)
 	} else {
 		user.LastLoginTime, user.LastLoginIP = &at, ip
@@ -177,8 +211,24 @@ func (c *AuthController) RefreshToken(w http.ResponseWriter, r *http.Request) {
 //
 // 日志写失败不影响登录结果，只打印到服务端日志：
 // 不能因为日志表出问题就把所有人挡在门外。
+//
+// 写入用 loginAuditContext：客户端断开不会让这条审计记录丢失（见 loginAuditTimeout）。
 func (c *AuthController) recordLogin(r *http.Request, userID uint64, status int8, failureReason string) {
-	err := c.LoginLogService.RecordLogin(r.Context(), userID, string(constants.LoginTypeUsername),
+	ctx, cancel := loginAuditContext(r)
+	defer cancel()
+	c.writeLoginLog(ctx, r, userID, status, failureReason)
+}
+
+// recordLoginFailureByName 凭证被拒时按用户名归属登录日志（查不到时 user_id=0）。
+// 查用户与写日志共用同一个审计预算，同样不受客户端断开影响。
+func (c *AuthController) recordLoginFailureByName(r *http.Request, username, failureReason string) {
+	ctx, cancel := loginAuditContext(r)
+	defer cancel()
+	c.writeLoginLog(ctx, r, c.AuthService.LookupUserIDByUsername(ctx, username), service.LoginStatusFailure, failureReason)
+}
+
+func (c *AuthController) writeLoginLog(ctx context.Context, r *http.Request, userID uint64, status int8, failureReason string) {
+	err := c.LoginLogService.RecordLogin(ctx, userID, string(constants.LoginTypeUsername),
 		middleware.ClientIP(r), r.UserAgent(), status, failureReason)
 	if err != nil {
 		log.Printf("登录日志写入失败: %v\n", err)

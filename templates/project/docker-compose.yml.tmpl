@@ -176,7 +176,7 @@ services:
       AUTHORIZATION: ${AUTHORIZATION:-change-me-654321}
       # db
       DB_NAME: {{ .DBName }}
-      DB_DSN: ${DB_DSN:-{{ .DBName }}:change-me-123456@tcp(mysql:3306)/{{ .DBName }}?charset=utf8mb4&parseTime=True&loc=Local}
+      DB_DSN: ${DB_DSN:-{{ .DBName }}:change-me-123456@tcp(mysql:3306)/{{ .DBName }}?charset=utf8mb4&parseTime=True&loc=Local&timeout=10s&readTimeout=30s&writeTimeout=30s}
       # redis
       REDIS_HOST: redis
       REDIS_PORT: 6379

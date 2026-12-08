@@ -42,6 +42,9 @@ const (
 
 	// requestLogWriteTimeout 单条日志写库的超时：库卡住时 worker 不会被一条日志永久占住。
 	requestLogWriteTimeout = 3 * time.Second
+	// requestLogMaxBatch 一次合批写入的最多条数。worker 手里最多多攥这么多条（不计入队列容量），
+	// 所以日志占用的内存上限是「队列容量 + worker 数 × 这个值」条。
+	requestLogMaxBatch = 100
 	// requestLogWarnInterval 丢弃 / 写失败告警的最小间隔。
 	requestLogWarnInterval = time.Minute
 )
@@ -90,10 +93,31 @@ func parseBoundedConfigInt(getString func(string) string, key string, def, max i
 	return v, nil
 }
 
-// requestLogJob 一条待写入的日志：kind 只用于告警文案，write 负责落库与落文件。
+// requestLogJob 一条待写入的日志：kind 只用于告警文案。
+//
+// 两种写法二选一：
+//   - write：单条写入（落库与落文件都在里面）；
+//   - batch + entry：可合批的日志。worker 把同一 batch 的多条合成一次写库，
+//     落文件仍然每条各写一次。访问日志、操作日志走这条路。
 type requestLogJob struct {
 	kind  string
 	write func(ctx context.Context) error
+	batch *requestLogBatcher
+	entry any
+}
+
+// requestLogBatcher 一类日志的合批写入器。
+//
+// 为什么要合批：逐条写库时每条日志一次提交，吞吐被磁盘的提交延迟卡死（E2E 实测慢盘每秒约 24 次
+// 提交，200 个请求的日志要写 20 秒，超过吞吐后队列满了就丢）。一条多值 INSERT 只提交一次。
+//
+// 合批不引入等待：worker 只顺手取走「此刻已经在队列里」的日志，空闲时单条照常立即写；
+// 只有积压时才自然合成一批。
+type requestLogBatcher struct {
+	// insert 一次写入多条（同一类型的 entry）；失败返回 error，由队列计数和告警。
+	insert func(ctx context.Context, entries []any) error
+	// file 把一条写进按天日志文件。与库是否写成功无关，每条恰好调用一次。
+	file func(entry any)
 }
 
 // throttle 限频计数：事件照常累计，距上次输出不足 interval 时不输出。
@@ -216,12 +240,124 @@ func (q *logQueue) enqueue(job requestLogJob) bool {
 
 // run worker 主循环。队列已被取消（排空超时）后不再开始任何写入，剩下的只计数不写。
 func (q *logQueue) run() {
+	buf := make([]requestLogJob, 0, requestLogMaxBatch)
 	for job := range q.jobs {
-		if q.ctx.Err() != nil {
-			q.abandoned.Add(1)
+		buf = append(buf[:0], job)
+		if job.batch != nil {
+			buf = q.collect(buf)
+		}
+		q.process(buf)
+	}
+}
+
+// collect 不等待地取走**开始时**已在队列里的日志（快照条数），凑满一批为止。
+// 只取快照条数而不是一直取到队列为空：入队持续进行时不会在这里打转，
+// worker 一次多攥的条数也有确定的上界。
+func (q *logQueue) collect(buf []requestLogJob) []requestLogJob {
+	for n := len(q.jobs); n > 0 && len(buf) < requestLogMaxBatch; n-- {
+		select {
+		case job, ok := <-q.jobs:
+			if !ok {
+				return buf
+			}
+			buf = append(buf, job)
+		default:
+			return buf
+		}
+	}
+	return buf
+}
+
+// process 写一组取出来的日志：单条的照常逐条写，可合批的按 batcher 分组各写一次。
+func (q *logQueue) process(jobs []requestLogJob) {
+	var order []*requestLogBatcher
+	groups := map[*requestLogBatcher][]requestLogJob{}
+	for _, job := range jobs {
+		if job.batch == nil {
+			if q.ctx.Err() != nil {
+				q.abandoned.Add(1)
+				continue
+			}
+			q.runJob(job)
 			continue
 		}
-		q.runJob(job)
+		if _, seen := groups[job.batch]; !seen {
+			order = append(order, job.batch)
+		}
+		groups[job.batch] = append(groups[job.batch], job)
+	}
+	for _, b := range order {
+		if q.ctx.Err() != nil {
+			q.abandoned.Add(uint64(len(groups[b])))
+			continue
+		}
+		q.runBatch(b, groups[b])
+	}
+}
+
+// runBatch 一次写入一组同类日志。
+//
+// 合批失败但库在预算内回了错误（例如其中一条触发约束错误）时逐条重试，坏的那条不连累整批；
+// 合批超时（库卡住）则整批记失败、不重试 —— 逐条重试只会把 worker 再卡 N 个超时。
+func (q *logQueue) runBatch(b *requestLogBatcher, jobs []requestLogJob) {
+	entries := make([]any, len(jobs))
+	for i, job := range jobs {
+		entries[i] = job.entry
+	}
+	timedOut, err := q.insert(b, entries)
+	for _, entry := range entries {
+		_ = safeLogCall(func() error { b.file(entry); return nil })
+	}
+	if err == nil {
+		return
+	}
+	if len(entries) == 1 || timedOut {
+		q.recordFailure(jobs[0].kind, len(entries), err)
+		return
+	}
+	for i := range entries {
+		if q.ctx.Err() != nil {
+			q.abandoned.Add(uint64(len(entries) - i))
+			return
+		}
+		if _, err := q.insert(b, entries[i:i+1]); err != nil {
+			q.recordFailure(jobs[i].kind, 1, err)
+		}
+	}
+}
+
+// insert 在单次写入超时内调用 batcher.insert；panic 按写失败处理。timedOut 表示写入期限已到。
+func (q *logQueue) insert(b *requestLogBatcher, entries []any) (timedOut bool, err error) {
+	ctx, cancel := context.WithTimeout(q.ctx, q.writeTimeout)
+	defer cancel()
+	err = safeLogCall(func() error { return b.insert(ctx, entries) })
+	return ctx.Err() != nil, err
+}
+
+// safeLogCall 调用写入回调，把 panic 转成 error：不能让 worker 少一个。
+func safeLogCall(fn func() error) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("panic: %v", p)
+		}
+	}()
+	return fn()
+}
+
+// recordFailure 计 n 条写失败，并（限频）告警。
+func (q *logQueue) recordFailure(kind string, n int, err error) {
+	total := q.failed.Add(uint64(n))
+	var (
+		pending uint64
+		ok      bool
+	)
+	for i := 0; i < n; i++ {
+		if c, hit := q.failWarn.hit(time.Now()); hit {
+			pending, ok = pending+c, true
+		}
+	}
+	if ok {
+		q.logf("%s写入失败 %d 条（累计 %d 条），最近一次错误: %v\n", kind, pending, total, err)
 	}
 }
 
@@ -229,21 +365,8 @@ func (q *logQueue) run() {
 func (q *logQueue) runJob(job requestLogJob) {
 	ctx, cancel := context.WithTimeout(q.ctx, q.writeTimeout)
 	defer cancel()
-	var err error
-	func() {
-		defer func() {
-			if p := recover(); p != nil {
-				err = fmt.Errorf("panic: %v", p)
-			}
-		}()
-		err = job.write(ctx)
-	}()
-	if err == nil {
-		return
-	}
-	total := q.failed.Add(1)
-	if n, ok := q.failWarn.hit(time.Now()); ok {
-		q.logf("%s写入失败 %d 条（累计 %d 条），最近一次错误: %v\n", job.kind, n, total, err)
+	if err := safeLogCall(func() error { return job.write(ctx) }); err != nil {
+		q.recordFailure(job.kind, 1, err)
 	}
 }
 

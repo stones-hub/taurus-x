@@ -14,6 +14,7 @@ import (
 
 	"github.com/stones-hub/taurus-pro-http/pkg/httpx"
 
+	"{{ .Module }}/app/helper"
 	"{{ .Module }}/app/model"
 )
 
@@ -59,12 +60,16 @@ func useRequestLogQueue(t *testing.T, q *logQueue) {
 func captureOperationLogs(t *testing.T) chan *model.OperationLog {
 	t.Helper()
 	got := make(chan *model.OperationLog, 16)
-	previous := persistOperationLog
-	persistOperationLog = func(_ context.Context, entry *model.OperationLog) error {
-		got <- entry
+	discardLogFiles(t)
+	previous := insertOperationLogs
+	insertOperationLogs = func(_ context.Context, entries []model.OperationLog) error {
+		for i := range entries {
+			entry := entries[i]
+			got <- &entry
+		}
 		return nil
 	}
-	t.Cleanup(func() { persistOperationLog = previous })
+	t.Cleanup(func() { insertOperationLogs = previous })
 	return got
 }
 
@@ -215,12 +220,13 @@ func TestLogQueue_DropsWhenFullWithoutBlocking(t *testing.T) {
 // TestAccessLog_FullQueueDoesNotBlockRequest 队列满时请求照常完成，日志被丢弃计数。
 func TestAccessLog_FullQueueDoesNotBlockRequest(t *testing.T) {
 	release := make(chan struct{})
-	previous := persistAccessLog
-	persistAccessLog = func(context.Context, *model.AccessLog) error { <-release; return nil }
-	t.Cleanup(func() { persistAccessLog = previous })
+	discardLogFiles(t)
+	previous := insertAccessLogs
+	insertAccessLogs = func(context.Context, []model.AccessLog) error { <-release; return nil }
+	t.Cleanup(func() { insertAccessLogs = previous })
 	q := newLogQueue(1, 1, (&recordingLogf{}).logf)
 	useRequestLogQueue(t, q)
-	// Cleanup 后进先出：先放行卡住的写入，再关队列，最后还原 persistAccessLog。
+	// Cleanup 后进先出：先放行卡住的写入，再关队列，最后还原 insertAccessLogs。
 	t.Cleanup(func() { close(release) })
 	handler := AccessLogMiddleware()(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		httpx.SendResponse(w, http.StatusOK, "ok", nil)
@@ -241,9 +247,10 @@ func TestAccessLog_FullQueueDoesNotBlockRequest(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("日志队列满时请求被阻塞")
 	}
-	// 1 条被 worker 取走卡住、1 条在队列里，其余全部丢弃
-	if dropped := q.dropped.Load(); dropped < 8 {
-		t.Fatalf("丢弃计数应至少为 8，实际 %d", dropped)
+	// worker 取走第一条时会顺手带走「当时已在队列里」的至多 1 条（容量为 1）合成一批，
+	// 然后卡在写入上；队列里再留 1 条，其余全部丢弃：至少丢 7 条，至多丢 8 条。
+	if dropped := q.dropped.Load(); dropped < 7 || dropped > 8 {
+		t.Fatalf("丢弃计数应为 7 或 8，实际 %d", dropped)
 	}
 }
 
@@ -555,5 +562,156 @@ func TestLogQueue_RepeatedStopWithExpiredCtxAfterDrainIsNotTimeout(t *testing.T)
 	}
 	if written.Load() != 4 || q.abandoned.Load() != 0 || q.failed.Load() != 0 {
 		t.Fatalf("written=%d abandoned=%d failed=%d，期望 4/0/0", written.Load(), q.abandoned.Load(), q.failed.Load())
+	}
+}
+
+// discardLogFiles 测试期间把按天日志文件指到临时目录，不在包目录下留 logs/。
+func discardLogFiles(t *testing.T) {
+	t.Helper()
+	prevAccess, prevOperation := accessLogFile, operationLogFile
+	accessLogFile = helper.NewDailyLogFile(t.TempDir(), "access")
+	operationLogFile = helper.NewDailyLogFile(t.TempDir(), "operation")
+	t.Cleanup(func() {
+		accessLogFile.Close()
+		operationLogFile.Close()
+		accessLogFile, operationLogFile = prevAccess, prevOperation
+	})
+}
+
+// testBatcher 记录每次合批写入的条数；fail 决定某次写入（按写入内容）是否失败。
+type testBatcher struct {
+	mu    sync.Mutex
+	sizes []int
+	files int
+	fail  func(entries []any) error
+	gate  chan struct{} // 非 nil 时第一次写入等它放行（制造积压）
+	gated atomic.Bool
+}
+
+func (b *testBatcher) batcher() *requestLogBatcher {
+	return &requestLogBatcher{
+		insert: func(_ context.Context, entries []any) error {
+			if b.gate != nil && b.gated.CompareAndSwap(false, true) {
+				<-b.gate
+			}
+			b.mu.Lock()
+			b.sizes = append(b.sizes, len(entries))
+			b.mu.Unlock()
+			if b.fail != nil {
+				return b.fail(entries)
+			}
+			return nil
+		},
+		file: func(any) { b.mu.Lock(); b.files++; b.mu.Unlock() },
+	}
+}
+
+// TestLogQueue_BacklogIsWrittenInBatches 积压时合批写库（提交次数远少于条数），落文件仍每条一次。
+func TestLogQueue_BacklogIsWrittenInBatches(t *testing.T) {
+	tb := &testBatcher{gate: make(chan struct{})}
+	b := tb.batcher()
+	q := newLogQueue(1000, 1, (&recordingLogf{}).logf)
+	for i := 0; i < 250; i++ {
+		if !q.enqueue(requestLogJob{kind: "访问日志", batch: b, entry: i}) {
+			t.Fatal("入队失败")
+		}
+	}
+	close(tb.gate)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := q.shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	total := 0
+	for _, n := range tb.sizes {
+		if n > requestLogMaxBatch {
+			t.Fatalf("单批 %d 条超过上限 %d", n, requestLogMaxBatch)
+		}
+		total += n
+	}
+	if total != 250 || tb.files != 250 {
+		t.Fatalf("应写库 250 条、落文件 250 条，实际 %d / %d（批次 %v）", total, tb.files, tb.sizes)
+	}
+	if len(tb.sizes) > 5 {
+		t.Fatalf("积压 250 条应合成少数几批，实际 %d 次写入：%v", len(tb.sizes), tb.sizes)
+	}
+	if q.failed.Load() != 0 {
+		t.Fatalf("不应有失败，实际 %d", q.failed.Load())
+	}
+}
+
+// TestLogQueue_BadRowDoesNotSinkBatch 合批里有一条写不进去（库在预算内回错）时逐条重试：
+// 只有坏的那条记失败，其余照常落库；落文件不重复。
+func TestLogQueue_BadRowDoesNotSinkBatch(t *testing.T) {
+	tb := &testBatcher{gate: make(chan struct{})}
+	tb.fail = func(entries []any) error {
+		for _, e := range entries {
+			if e.(int) == 7 {
+				return errors.New("simulated data too long")
+			}
+		}
+		return nil
+	}
+	b := tb.batcher()
+	logs := &recordingLogf{}
+	q := newLogQueue(100, 1, logs.logf)
+	for i := 0; i < 20; i++ {
+		q.enqueue(requestLogJob{kind: "操作日志", batch: b, entry: i})
+	}
+	close(tb.gate)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := q.shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if q.failed.Load() != 1 {
+		t.Fatalf("只有坏的那条应记失败，实际 %d（批次 %v）", q.failed.Load(), tb.sizes)
+	}
+	if tb.files != 20 {
+		t.Fatalf("落文件应每条恰好一次，实际 %d", tb.files)
+	}
+	if logs.count("操作日志写入失败") != 1 {
+		t.Fatalf("写失败应告警一次，实际日志: %v", logs.lines)
+	}
+}
+
+// TestLogQueue_BatchTimeoutIsNotRetriedPerRow 库卡住导致合批超时：整批记失败，不逐条重试
+// （否则 worker 会被再卡 N 个超时）。
+func TestLogQueue_BatchTimeoutIsNotRetriedPerRow(t *testing.T) {
+	var calls atomic.Int64
+	gate := make(chan struct{})
+	b := &requestLogBatcher{
+		insert: func(ctx context.Context, entries []any) error {
+			if calls.Add(1) == 1 {
+				<-gate // 第一条单独写，等后面的积压
+				return nil
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		},
+		file: func(any) {},
+	}
+	q := newLogQueue(100, 1, (&recordingLogf{}).logf)
+	q.writeTimeout = 50 * time.Millisecond
+	q.enqueue(requestLogJob{kind: "访问日志", batch: b, entry: 0})
+	// 等 worker 取走第一条并卡住，再积压 10 条后放行：这 10 条合成一批，然后超时
+	deadline := time.Now().Add(2 * time.Second)
+	for calls.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	for i := 1; i <= 10; i++ {
+		q.enqueue(requestLogJob{kind: "访问日志", batch: b, entry: i})
+	}
+	close(gate)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := q.shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if q.failed.Load() != 10 {
+		t.Fatalf("超时的整批应记 10 条失败，实际 %d", q.failed.Load())
+	}
+	if calls.Load() > 3 {
+		t.Fatalf("超时后不应逐条重试，实际写入调用 %d 次", calls.Load())
 	}
 }

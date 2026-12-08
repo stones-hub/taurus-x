@@ -86,6 +86,7 @@ func TestGenerate_Combinations(t *testing.T) {
 			assertSessionRevocationWiring(t, outDir)
 			assertUserManageGuardWiring(t, outDir)
 			assertRBACGrantCeilingWiring(t, outDir)
+			assertDatabaseStallHardening(t, outDir)
 			assertStartupSelfCheckWiring(t, outDir)
 			assertPasswordHashing(t, outDir)
 			assertSystemPermissionOnlyPromotable(t, outDir)
@@ -978,6 +979,44 @@ func assertSessionRevocationWiring(t *testing.T, outDir string) {
 // 行为由生成项目里的 app/controller/user_admin_guard_test.go 用 sqlmock 在**真实调用链**
 // 上验证「拒绝时零写入」，两者缺一不可：
 // 原来的漏洞恰恰是「纯守卫单测全绿，但守卫排在三次独立提交的最后一步」。
+// assertDatabaseStallHardening MySQL 卡住 / 客户端断开 / 慢盘时的三处加固（E2E 实测发现）：
+//   - 登录校验有数据库预算，不再挂到客户端放弃；默认 DSN 带 socket 超时；
+//   - 登录审计写入脱离请求取消，客户端断开不丢失败登录记录；
+//   - 访问 / 操作日志合批写库，吞吐不受「每条一次提交」限制。
+func assertDatabaseStallHardening(t *testing.T, outDir string) {
+	t.Helper()
+	backend := filepath.Join(outDir, "backend")
+	compose := readFile(t, filepath.Join(outDir, "docker-compose.yml"))
+	if !strings.Contains(compose, "readTimeout=30s") {
+		t.Error("docker-compose.yml 默认 DB_DSN 缺少 readTimeout：MySQL 卡住时请求无限等待")
+	}
+
+	login := funcBody(readFile(t, filepath.Join(backend, "app", "controller", "auth_controller.go")),
+		"func (c *AuthController) Login(")
+	if !strings.Contains(login, "context.WithTimeout(r.Context(), loginBackendTimeout)") ||
+		strings.Contains(login, "PasswordLogin(r.Context()") {
+		t.Error("登录凭证校验没有数据库预算：MySQL 卡住时登录挂到客户端放弃")
+	}
+	if strings.Contains(login, "RecordLastLogin(r.Context()") {
+		t.Error("最后登录信息写入仍跟随请求取消")
+	}
+	auth := readFile(t, filepath.Join(backend, "app", "controller", "auth_controller.go"))
+	if !strings.Contains(auth, "context.WithoutCancel(r.Context())") ||
+		strings.Contains(funcBody(auth, "func (c *AuthController) recordLogin("), "r.Context()") {
+		t.Error("登录日志写入仍跟随请求取消：客户端断开会丢失败登录的审计记录")
+	}
+
+	for _, tc := range []struct{ file, batcher string }{
+		{"access_log.go", "batch: accessLogBatcher"},
+		{"operation_log.go", "batch: operationLogBatcher"},
+	} {
+		src := readFile(t, filepath.Join(backend, "app", "middleware", tc.file))
+		if !strings.Contains(src, tc.batcher) || !strings.Contains(src, "CreateBatch(ctx, entries)") {
+			t.Errorf("%s 没有走合批写库：慢盘上日志吞吐受单条提交延迟限制", tc.file)
+		}
+	}
+}
+
 // assertRBACGrantCeilingWiring 授权上限（防横向提权）必须接在每个改角色 / 改权限 / 管理账号的入口上。
 //
 // 真库实测复现过：只拦超管角色时，持有「分配角色」接口权限的普通管理员能把更大的普通角色

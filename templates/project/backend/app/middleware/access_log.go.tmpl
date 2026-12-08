@@ -29,12 +29,22 @@ func getAccessLogRepo() *repo.AccessLogRepository {
 // accessLogFile 全局访问日志文件（按天分割，logs/access-YYYY-MM-DD.log）
 var accessLogFile = helper.NewDailyLogFile("logs", "access")
 
-// persistAccessLog 落库 + 落文件，由请求日志队列的 worker 调用；返回落库错误。
+// insertAccessLogs 一次写入多条访问日志（一条多值 INSERT、一次提交），由请求日志队列的 worker 调用。
 // 声明成变量是为了测试能替换掉真实数据库。
-var persistAccessLog = func(ctx context.Context, entry *model.AccessLog) error {
-	err := getAccessLogRepo().Create(ctx, entry)
-	accessLogFile.Write(formatAccessLine(entry))
-	return err
+var insertAccessLogs = func(ctx context.Context, entries []model.AccessLog) error {
+	return getAccessLogRepo().CreateBatch(ctx, entries)
+}
+
+// accessLogBatcher 访问日志的合批写入器（见 requestLogBatcher）：库合批写，文件每条一行。
+var accessLogBatcher = &requestLogBatcher{
+	insert: func(ctx context.Context, entries []any) error {
+		rows := make([]model.AccessLog, len(entries))
+		for i, entry := range entries {
+			rows[i] = *entry.(*model.AccessLog)
+		}
+		return insertAccessLogs(ctx, rows)
+	},
+	file: func(entry any) { accessLogFile.Write(formatAccessLine(entry.(*model.AccessLog))) },
 }
 
 // AccessLogMiddleware 访问日志中间件：记录每个 API 请求（method/path/状态码/IP/耗时/请求体/响应体）
@@ -84,9 +94,7 @@ func AccessLogMiddleware() func(next http.Handler) http.Handler {
 				RequestBody:  truncate(requestBody, 4096),
 				ResponseBody: truncate(responseBody, maxBodyLogSize),
 			}
-			enqueueRequestLog(requestLogJob{kind: "访问日志", write: func(ctx context.Context) error {
-				return persistAccessLog(ctx, entry)
-			}})
+			enqueueRequestLog(requestLogJob{kind: "访问日志", batch: accessLogBatcher, entry: entry})
 		})
 	}
 }

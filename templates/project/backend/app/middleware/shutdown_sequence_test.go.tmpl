@@ -32,26 +32,27 @@ func TestGracefulShutdown_SlowHTTPStillDrainsLogsBeforeClosingResources(t *testi
 		slowStarted    = make(chan struct{})
 		releaseSlow    = make(chan struct{})
 		slowFinished   = make(chan struct{})
-		previousAccess = persistAccessLog
+		previousAccess = insertAccessLogs
 	)
 	mark := func(e string) {
 		orderMu.Lock()
 		defer orderMu.Unlock()
 		order = append(order, e)
 	}
-	persistAccessLog = func(ctx context.Context, _ *model.AccessLog) error {
+	discardLogFiles(t)
+	insertAccessLogs = func(ctx context.Context, entries []model.AccessLog) error {
 		select {
-		case <-time.After(10 * time.Millisecond): // 每条写库 10ms，制造积压
+		case <-time.After(10 * time.Millisecond): // 每次写库 10ms，制造积压
 		case <-ctx.Done():
 			return ctx.Err()
 		}
 		if dbClosed.Load() {
 			writesAfterDB.Add(1)
 		}
-		written.Add(1)
+		written.Add(int64(len(entries)))
 		return nil
 	}
-	t.Cleanup(func() { persistAccessLog = previousAccess })
+	t.Cleanup(func() { insertAccessLogs = previousAccess })
 	q := newLogQueue(100, 1, (&recordingLogf{}).logf)
 	useRequestLogQueue(t, q)
 
