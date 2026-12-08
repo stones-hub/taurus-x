@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"strconv"
@@ -57,6 +58,9 @@ type RequestLogQueueConfig struct {
 	Capacity     int
 	Workers      int
 	DrainTimeout time.Duration
+	// Delivery 投递方式：sync（默认，请求返回前写库，失败落补录文件）或 async（走本队列，可能丢），
+	// 见 request_log_delivery.go。
+	Delivery string
 }
 
 // ResolveRequestLogQueueConfig 解析队列配置：未配置取默认值；非整数、<=0 或超过上限返回 error，
@@ -74,7 +78,11 @@ func ResolveRequestLogQueueConfig(getString func(string) string) (RequestLogQueu
 	if err != nil {
 		return RequestLogQueueConfig{}, err
 	}
-	return RequestLogQueueConfig{Capacity: capacity, Workers: workers, DrainTimeout: time.Duration(drain) * time.Second}, nil
+	delivery, err := ResolveRequestLogDelivery(getString)
+	if err != nil {
+		return RequestLogQueueConfig{}, err
+	}
+	return RequestLogQueueConfig{Capacity: capacity, Workers: workers, DrainTimeout: time.Duration(drain) * time.Second, Delivery: delivery}, nil
 }
 
 // parseBoundedConfigInt 解析 [1, max] 范围内的整数配置项；空值取 def。
@@ -104,6 +112,10 @@ type requestLogJob struct {
 	write func(ctx context.Context) error
 	batch *requestLogBatcher
 	entry any
+	// done 非 nil 表示调用方在等这条日志的结果（sync 投递，见 request_log_delivery.go）：
+	// 这条日志不允许丢——队列满时入队阻塞而不是丢弃；写库失败、被放弃时整条落补录文件；
+	// 无论成败，收尾时 close(done) 放行等待的请求。
+	done chan struct{}
 }
 
 // requestLogBatcher 一类日志的合批写入器。
@@ -242,6 +254,44 @@ func (q *logQueue) enqueue(job requestLogJob) bool {
 	return false
 }
 
+var (
+	errRequestLogQueueClosed = errors.New("请求日志队列已关闭")
+	errRequestLogAbandoned   = errors.New("退出时日志排空超时，未写入数据库")
+)
+
+// enqueueWait 给「不允许丢」的日志入队（job.done 非 nil）：队列满时阻塞等位置（背压），不丢弃；
+// 队列已关闭时当场按失败收尾（落补录文件）。
+//
+// 阻塞期间持有读锁：shutdown 要等它入队完成才能关闭队列，worker 不拿这把锁、照常消费，所以不会死锁。
+func (q *logQueue) enqueueWait(job requestLogJob) {
+	q.mu.RLock()
+	if q.closed {
+		q.mu.RUnlock()
+		q.finish(job, errRequestLogQueueClosed)
+		return
+	}
+	q.jobs <- job
+	q.mu.RUnlock()
+}
+
+// finish 给一条日志收尾。只对有人在等的日志（done 非 nil）起作用：没写进数据库的落补录文件，
+// 然后放行等待方。每条日志只能收尾一次。
+func (q *logQueue) finish(job requestLogJob, err error) {
+	if job.done == nil {
+		return
+	}
+	if err != nil {
+		saveUnsavedRequestLog(job, err)
+	}
+	close(job.done)
+}
+
+func (q *logQueue) finishAll(jobs []requestLogJob, err error) {
+	for _, job := range jobs {
+		q.finish(job, err)
+	}
+}
+
 // run worker 主循环。队列已被取消（排空超时）后不再开始任何写入，剩下的只计数不写。
 func (q *logQueue) run() {
 	buf := make([]requestLogJob, 0, requestLogMaxBatch)
@@ -280,9 +330,11 @@ func (q *logQueue) process(jobs []requestLogJob) {
 		if job.batch == nil {
 			if q.ctx.Err() != nil {
 				q.abandoned.Add(1)
+				q.finish(job, errRequestLogAbandoned)
 				continue
 			}
 			q.runJob(job)
+			q.finish(job, nil)
 			continue
 		}
 		if _, seen := groups[job.batch]; !seen {
@@ -293,6 +345,7 @@ func (q *logQueue) process(jobs []requestLogJob) {
 	for _, b := range order {
 		if q.ctx.Err() != nil {
 			q.abandoned.Add(uint64(len(groups[b])))
+			q.finishAll(groups[b], errRequestLogAbandoned)
 			continue
 		}
 		q.runBatch(b, groups[b])
@@ -313,20 +366,25 @@ func (q *logQueue) runBatch(b *requestLogBatcher, jobs []requestLogJob) {
 		_ = safeLogCall(func() error { b.file(entry); return nil })
 	}
 	if err == nil {
+		q.finishAll(jobs, nil)
 		return
 	}
 	if len(entries) == 1 || timedOut {
 		q.recordFailure(jobs[0].kind, len(entries), err)
+		q.finishAll(jobs, err)
 		return
 	}
 	for i := range entries {
 		if q.ctx.Err() != nil {
 			q.abandoned.Add(uint64(len(entries) - i))
+			q.finishAll(jobs[i:], errRequestLogAbandoned)
 			return
 		}
-		if _, err := q.insert(b, entries[i:i+1]); err != nil {
-			q.recordFailure(jobs[i].kind, 1, err)
+		_, rowErr := q.insert(b, entries[i:i+1])
+		if rowErr != nil {
+			q.recordFailure(jobs[i].kind, 1, rowErr)
 		}
+		q.finish(jobs[i], rowErr)
 	}
 }
 
@@ -441,6 +499,7 @@ var (
 // 此前若已经懒启动过一个队列（Start 之前就有请求进来），先把它关掉并在 cfg.DrainTimeout 内
 // 写完它已收下的日志，它的 worker 随之退出，不会泄漏。
 func StartRequestLogQueue(cfg RequestLogQueueConfig) (stop func(ctx context.Context) error) {
+	requestLogAsync.Store(cfg.Delivery == RequestLogDeliveryAsync)
 	requestLogsMu.Lock()
 	q := newLogQueue(cfg.Capacity, cfg.Workers, nil)
 	old := requestLogs.Swap(q)
@@ -452,7 +511,13 @@ func StartRequestLogQueue(cfg RequestLogQueueConfig) (stop func(ctx context.Cont
 		}
 		cancel()
 	}
-	return q.shutdown
+	// 补录任务（把写库失败时落到本机文件的日志写回数据库）与队列同生命周期：
+	// 它要访问数据库，必须和队列一样在数据库关闭之前停下。
+	stopReplay := startUnsavedLogReplayer(unsavedLogs, unsavedLogReplayInterval)
+	return func(ctx context.Context) error {
+		stopReplay(ctx)
+		return q.shutdown(ctx)
+	}
 }
 
 // currentRequestLogQueue 返回当前队列；启动流程没建队列（没调用 StartRequestLogQueue）时

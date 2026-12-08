@@ -28,13 +28,20 @@ http:
 
   auth_trusted_origins: ${AUTH_TRUSTED_ORIGINS:none}
 
-  # 访问日志 / 操作日志的异步写入队列（见 app/middleware/request_log_queue.go）。
-  # 队列满时新日志直接丢弃并计数（请求不等日志），丢弃与写库失败每分钟最多告警一条汇总；
-  # 优雅退出的「日志排空」阶段最多等 drain_timeout_seconds 秒（独立计时，不受 HTTP 关闭阶段影响），
-  # 超时后取消在写的写入、剩余日志不再写入。
-  # 每条日志最多带约 84KB 请求/响应体，最坏内存占用约 queue_capacity × 84KB。
+  # 访问日志 / 操作日志的写入方式（见 app/middleware/request_log_delivery.go）。
+  # delivery:
+  #   sync（默认）  请求返回前日志已写进数据库；写库失败时整条落到 logs/request-log-unsaved.jsonl，
+  #                 后台任务每分钟检查一次、数据库恢复后自动补录，**不丢日志**。代价是每个被记录的请求
+  #                 多一到两次同步写库。只有进程在写日志的瞬间被强杀 / 断电才会丢那一条。
+  #   async         交给有界队列异步写、请求不等日志，吞吐更高；队列满、写库失败、退出排空超时都会
+  #                 **丢日志**（只计数，每分钟最多告警一条汇总）。审计要求不能丢日志时不要用。
+  #   其它值拒绝启动。
+  # 下面三项只对 async 生效：队列容量、worker 数、优雅退出时「日志排空」阶段最多等多少秒
+  # （独立计时，超时后取消在写的写入、剩余日志不再写入）。每条日志最多带约 84KB 请求/响应体，
+  # 最坏内存占用约 queue_capacity × 84KB。
   # 取值必须是正整数：queue_capacity ≤ 100000、workers ≤ 32、drain_timeout_seconds ≤ 8，否则拒绝启动。
   request_log:
+    delivery: ${REQUEST_LOG_DELIVERY:sync}
     queue_capacity: ${REQUEST_LOG_QUEUE_CAPACITY:1000}
     workers: ${REQUEST_LOG_WORKERS:2}
     drain_timeout_seconds: ${REQUEST_LOG_DRAIN_TIMEOUT_SECONDS:5}

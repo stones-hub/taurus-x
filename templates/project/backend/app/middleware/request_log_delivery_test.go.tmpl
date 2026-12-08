@@ -1,0 +1,506 @@
+package middleware
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stones-hub/taurus-pro-http/pkg/httpx"
+
+	"{{ .Module }}/app/model"
+)
+
+// useSyncDelivery 切到默认的 sync 投递，并把补录文件放进临时目录；测试结束还原。
+func useSyncDelivery(t *testing.T) (*unsavedLogStore, *recordingLogf) {
+	t.Helper()
+	trustedProxiesOnce.Do(func() { trustedProxiesList = nil })
+	discardLogFiles(t)
+	rec := &recordingLogf{}
+	store := newUnsavedLogStore(t.TempDir(), rec.logf)
+	prevStore := unsavedLogs
+	unsavedLogs = store
+	prevAsync := requestLogAsync.Swap(false)
+	q := newLogQueue(100, 2, (&recordingLogf{}).logf)
+	prevQueue := requestLogs.Swap(q)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = q.shutdown(ctx)
+		requestLogs.Store(prevQueue)
+		unsavedLogs = prevStore
+		requestLogAsync.Store(prevAsync)
+	})
+	return store, rec
+}
+
+// accessInsertRecorder 替换访问日志的落库：记录写进去的条目，fail 决定某条是否写失败。
+type accessInsertRecorder struct {
+	mu    sync.Mutex
+	rows  []model.AccessLog
+	calls int
+	fail  func(row model.AccessLog) error
+}
+
+func (r *accessInsertRecorder) install(t *testing.T) {
+	t.Helper()
+	previous := insertAccessLogs
+	insertAccessLogs = func(ctx context.Context, entries []model.AccessLog) error {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.calls++
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		for _, row := range entries {
+			if r.fail != nil {
+				if err := r.fail(row); err != nil {
+					return err
+				}
+			}
+		}
+		r.rows = append(r.rows, entries...)
+		return nil
+	}
+	t.Cleanup(func() { insertAccessLogs = previous })
+}
+
+func (r *accessInsertRecorder) snapshot() (rows []model.AccessLog, calls int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]model.AccessLog(nil), r.rows...), r.calls
+}
+
+func (r *accessInsertRecorder) setFail(fail func(row model.AccessLog) error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.fail = fail
+}
+
+func serveAccessLogged(t *testing.T, ctx context.Context, path string) {
+	t.Helper()
+	handler := AccessLogMiddleware()(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		httpx.SendResponse(w, http.StatusOK, "ok", nil)
+	}))
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"page_no":1}`)).WithContext(ctx)
+	req.Header.Set("Content-Type", "application/json")
+	handler.ServeHTTP(httptest.NewRecorder(), req)
+}
+
+func unsavedLines(t *testing.T, store *unsavedLogStore) int {
+	t.Helper()
+	n := 0
+	files, _ := filepath.Glob(filepath.Join(store.dir, "request-log-unsaved*.jsonl"))
+	for _, f := range files {
+		if strings.HasSuffix(f, unsavedLogCorruptName) {
+			continue
+		}
+		data, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatalf("读补录文件: %v", err)
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			if strings.TrimSpace(line) != "" {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+func TestResolveRequestLogDelivery(t *testing.T) {
+	for raw, want := range map[string]string{"": RequestLogDeliverySync, "sync": RequestLogDeliverySync, " ASYNC ": RequestLogDeliveryAsync} {
+		got, err := ResolveRequestLogDelivery(func(string) string { return raw })
+		if err != nil || got != want {
+			t.Errorf("%q 应解析为 %s，实际 %q %v", raw, want, got, err)
+		}
+	}
+	// 拼错不能悄悄退回某一种：那等于把「日志会不会丢」交给运气。
+	for _, bad := range []string{"synchronous", "true", "0", "queue"} {
+		if _, err := ResolveRequestLogDelivery(func(string) string { return bad }); err == nil {
+			t.Errorf("%q 应拒绝", bad)
+		}
+	}
+	cfg, err := ResolveRequestLogQueueConfig(func(string) string { return "" })
+	if err != nil || cfg.Delivery != RequestLogDeliverySync {
+		t.Fatalf("未配置时投递方式应为 sync（不丢日志），实际 %+v %v", cfg, err)
+	}
+}
+
+// sync 的核心承诺：handler 返回时日志已经写进数据库。
+func TestDelivery_SyncWritesBeforeRequestReturns(t *testing.T) {
+	store, _ := useSyncDelivery(t)
+	rec := &accessInsertRecorder{}
+	rec.install(t)
+
+	// 请求的 context 已取消（客户端断开）也必须写：写库用的是独立 context。
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	serveAccessLogged(t, ctx, "/admin/user/list")
+
+	rows, _ := rec.snapshot()
+	if len(rows) != 1 || rows[0].Path != "/admin/user/list" {
+		t.Fatalf("请求返回时日志应已写库，实际 %d 条", len(rows))
+	}
+	if rows[0].CreatedAt.IsZero() {
+		t.Error("访问日志应显式带上访问时间：补录时要保留原始时间")
+	}
+	if n := unsavedLines(t, store); n != 0 {
+		t.Errorf("写库成功不应产生补录文件，实际 %d 行", n)
+	}
+}
+
+// 写库失败不能丢：整条落补录文件；数据库恢复后补录回去，内容和原始时间不变。
+func TestDelivery_SyncFailureIsSavedThenReplayed(t *testing.T) {
+	store, logs := useSyncDelivery(t)
+	rec := &accessInsertRecorder{}
+	rec.setFail(func(model.AccessLog) error { return errors.New("db down") })
+	rec.install(t)
+
+	before := time.Now().Add(-time.Second)
+	for _, path := range []string{"/admin/a", "/admin/b", "/admin/c"} {
+		serveAccessLogged(t, context.Background(), path)
+	}
+	if rows, _ := rec.snapshot(); len(rows) != 0 {
+		t.Fatalf("写库失败时不应有成功记录，实际 %d", len(rows))
+	}
+	if n := unsavedLines(t, store); n != 3 {
+		t.Fatalf("3 条写库失败的日志都必须落进补录文件，实际 %d 行", n)
+	}
+	if logs.count("已保存到") != 1 {
+		t.Errorf("落补录文件的告警应限频为一条汇总，实际 %d 条", logs.count("已保存到"))
+	}
+
+	rec.setFail(nil)
+	imported, kept := store.replay(context.Background())
+	if imported != 3 || kept != 0 {
+		t.Fatalf("数据库恢复后应全部补录，实际写入 %d 仍待 %d", imported, kept)
+	}
+	rows, _ := rec.snapshot()
+	paths := map[string]bool{}
+	for _, row := range rows {
+		paths[row.Path] = true
+		if row.LogID != 0 {
+			t.Errorf("补录的条目主键应交给数据库分配，实际 %d", row.LogID)
+		}
+		if row.CreatedAt.Before(before) || row.CreatedAt.After(time.Now().Add(time.Second)) {
+			t.Errorf("补录应保留原始访问时间，实际 %v", row.CreatedAt)
+		}
+		if row.Method != http.MethodPost || row.StatusCode != http.StatusOK || !strings.Contains(row.RequestBody, "page_no") {
+			t.Errorf("补录的条目内容不完整: %+v", row)
+		}
+	}
+	if len(paths) != 3 {
+		t.Errorf("补录后应有 3 条不同路径的日志，实际 %v", paths)
+	}
+	if n := unsavedLines(t, store); n != 0 || store.hasPending() {
+		t.Errorf("补录完成后不应再有待补录内容，实际 %d 行", n)
+	}
+}
+
+// 数据库还没恢复时补录不能把条目弄丢，也不能对着坏库逐条重试到底。
+func TestDelivery_ReplayKeepsEverythingWhileDatabaseDown(t *testing.T) {
+	store, _ := useSyncDelivery(t)
+	rec := &accessInsertRecorder{}
+	rec.setFail(func(model.AccessLog) error { return errors.New("db down") })
+	rec.install(t)
+	for i := 0; i < 6; i++ {
+		serveAccessLogged(t, context.Background(), "/admin/x")
+	}
+	_, callsBefore := rec.snapshot()
+
+	imported, kept := store.replay(context.Background())
+	if imported != 0 || kept != 6 {
+		t.Fatalf("数据库不可用时应一条都不丢地留下，实际写入 %d 仍待 %d", imported, kept)
+	}
+	if _, calls := rec.snapshot(); calls-callsBefore != unsavedLogMaxConsecutiveFailures {
+		t.Errorf("连续失败 %d 条后本轮应停止尝试，实际尝试 %d 次", unsavedLogMaxConsecutiveFailures, calls-callsBefore)
+	}
+	if n := unsavedLines(t, store); n != 6 {
+		t.Fatalf("补录失败后文件里应仍是 6 行，实际 %d", n)
+	}
+
+	rec.setFail(nil)
+	if imported, kept = store.replay(context.Background()); imported != 6 || kept != 0 {
+		t.Fatalf("恢复后应补录 6 条，实际写入 %d 仍待 %d", imported, kept)
+	}
+}
+
+// 单条被数据库拒绝（比如超长）不能挡住后面的条目，它自己继续留着等人处理。
+func TestDelivery_ReplayRejectedRowDoesNotBlockOthers(t *testing.T) {
+	store, _ := useSyncDelivery(t)
+	rec := &accessInsertRecorder{}
+	rec.setFail(func(model.AccessLog) error { return errors.New("db down") })
+	rec.install(t)
+	for _, path := range []string{"/admin/ok1", "/admin/bad", "/admin/ok2"} {
+		serveAccessLogged(t, context.Background(), path)
+	}
+	rec.setFail(func(row model.AccessLog) error {
+		if row.Path == "/admin/bad" {
+			return errors.New("data too long")
+		}
+		return nil
+	})
+	imported, kept := store.replay(context.Background())
+	if imported != 2 || kept != 1 {
+		t.Fatalf("应补录 2 条、留下被拒的 1 条，实际写入 %d 仍待 %d", imported, kept)
+	}
+	if n := unsavedLines(t, store); n != 1 {
+		t.Errorf("被拒的那条应仍在补录文件里，实际 %d 行", n)
+	}
+}
+
+// 解析不了的行（文件被改坏、半行）移到 corrupt 文件，不反复重试，也不影响其它行。
+func TestDelivery_ReplayMovesCorruptLineAside(t *testing.T) {
+	store, logs := useSyncDelivery(t)
+	rec := &accessInsertRecorder{}
+	rec.setFail(func(model.AccessLog) error { return errors.New("db down") })
+	rec.install(t)
+	serveAccessLogged(t, context.Background(), "/admin/ok")
+	if err := store.appendLine(store.mainPath(), []byte(`{"kind":"access","entry":{"path":`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.appendLine(store.mainPath(), []byte(`{"kind":"nope","entry":{}}`)); err != nil {
+		t.Fatal(err)
+	}
+	rec.setFail(nil)
+	imported, kept := store.replay(context.Background())
+	if imported != 3 || kept != 0 {
+		t.Fatalf("好的 1 条补录、坏的 2 行移走后都算处理完，实际 %d / %d", imported, kept)
+	}
+	if rows, _ := rec.snapshot(); len(rows) != 1 {
+		t.Errorf("只有 1 条能写库，实际 %d", len(rows))
+	}
+	corrupt, err := os.ReadFile(filepath.Join(store.dir, unsavedLogCorruptName))
+	if err != nil || strings.Count(string(corrupt), "\n") != 2 {
+		t.Errorf("2 行坏数据应在 corrupt 文件里，实际 %q %v", corrupt, err)
+	}
+	if logs.count("解析不了") != 2 {
+		t.Errorf("每行坏数据都应留下日志，实际 %d", logs.count("解析不了"))
+	}
+}
+
+// 数据库和补录文件都写不进去时，整条内容必须出现在进程日志里（最后的落脚点），而且每条都打。
+func TestDelivery_UnwritableSpillFileLogsWholeEntry(t *testing.T) {
+	store, logs := useSyncDelivery(t)
+	blocker := filepath.Join(store.dir, "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store.dir = filepath.Join(blocker, "logs") // 父路径是普通文件，目录建不出来
+	rec := &accessInsertRecorder{}
+	rec.setFail(func(model.AccessLog) error { return errors.New("db down") })
+	rec.install(t)
+	serveAccessLogged(t, context.Background(), "/admin/first")
+	serveAccessLogged(t, context.Background(), "/admin/second")
+	if logs.count("日志可能丢失") != 2 {
+		t.Fatalf("两条都必须各自留下日志（不限频），实际 %d", logs.count("日志可能丢失"))
+	}
+	if logs.count(`"path":"/admin/first"`) != 1 || logs.count(`"path":"/admin/second"`) != 1 {
+		t.Error("进程日志里应有整条日志内容")
+	}
+}
+
+// async 仍走队列（不经过同步写库），行为与原来一致。
+func TestDelivery_AsyncGoesThroughQueue(t *testing.T) {
+	store, _ := useSyncDelivery(t)
+	rec := &accessInsertRecorder{}
+	rec.install(t)
+	q := newLogQueue(10, 1, (&recordingLogf{}).logf)
+	useRequestLogQueue(t, q) // 切到 async
+	serveAccessLogged(t, context.Background(), "/admin/async")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := q.shutdown(ctx); err != nil {
+		t.Fatalf("排空队列: %v", err)
+	}
+	if rows, _ := rec.snapshot(); len(rows) != 1 {
+		t.Fatalf("async 下日志应由队列写入，实际 %d", len(rows))
+	}
+	if n := unsavedLines(t, store); n != 0 {
+		t.Errorf("async 不使用补录文件，实际 %d 行", n)
+	}
+}
+
+// 补录任务：启动即处理上次运行留下的文件；stop 之后不再写库。
+func TestUnsavedLogReplayer_ImportsLeftoversAndStops(t *testing.T) {
+	store, _ := useSyncDelivery(t)
+	rec := &accessInsertRecorder{}
+	rec.setFail(func(model.AccessLog) error { return errors.New("db down") })
+	rec.install(t)
+	serveAccessLogged(t, context.Background(), "/admin/leftover")
+	rec.setFail(nil)
+
+	stop := startUnsavedLogReplayer(store, 10*time.Millisecond)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if rows, _ := rec.snapshot(); len(rows) == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("补录任务没有把上次留下的日志写回数据库")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	stop(ctx)
+	stop(ctx) // 可重复调用
+	if ctx.Err() != nil {
+		t.Fatal("stop 应在补录任务退出后立即返回")
+	}
+
+	rec.setFail(func(model.AccessLog) error { return errors.New("db down") })
+	serveAccessLogged(t, context.Background(), "/admin/after-stop")
+	_, callsBefore := rec.snapshot()
+	time.Sleep(50 * time.Millisecond)
+	if _, calls := rec.snapshot(); calls != callsBefore {
+		t.Error("stop 之后补录任务不应再访问数据库")
+	}
+}
+
+// sync 的吞吐靠合批：worker 被占住时到达的多条日志合成一次写库，而且每个请求都等到自己那条有了结果。
+func TestDelivery_SyncBatchesConcurrentRequestsAndEachWaits(t *testing.T) {
+	useSyncDelivery(t)
+	q := newLogQueue(100, 1, (&recordingLogf{}).logf)
+	previous := requestLogs.Swap(q)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = q.shutdown(ctx)
+		requestLogs.Store(previous)
+	})
+
+	gate := make(chan struct{})
+	var mu sync.Mutex
+	var batches []int
+	prevInsert := insertAccessLogs
+	insertAccessLogs = func(_ context.Context, entries []model.AccessLog) error {
+		<-gate
+		mu.Lock()
+		batches = append(batches, len(entries))
+		mu.Unlock()
+		return nil
+	}
+	t.Cleanup(func() { insertAccessLogs = prevInsert })
+
+	const n = 20
+	var wg sync.WaitGroup
+	var returned atomic.Int32
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			serveAccessLogged(t, context.Background(), "/admin/batch")
+			returned.Add(1)
+		}()
+	}
+	// 写库被卡住期间，没有任何请求可以先返回（等所有请求都跑到「等日志」这一步）。
+	time.Sleep(150 * time.Millisecond)
+	if got := returned.Load(); got != 0 {
+		t.Fatalf("日志还没写库，不应有请求返回，实际已返回 %d 个", got)
+	}
+	close(gate)
+	wg.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	total := 0
+	for _, size := range batches {
+		total += size
+	}
+	if total != n {
+		t.Fatalf("%d 个请求的日志都应写库，实际 %d", n, total)
+	}
+	if len(batches) > 3 {
+		t.Errorf("积压的日志应合批写入（预期 2 次：先 1 条、再 19 条），实际 %d 次: %v", len(batches), batches)
+	}
+}
+
+// 队列满时 sync 不丢：请求阻塞等位置，最终每条都写库。
+func TestDelivery_SyncFullQueueBlocksInsteadOfDropping(t *testing.T) {
+	useSyncDelivery(t)
+	logs := &recordingLogf{}
+	q := newLogQueue(1, 1, logs.logf)
+	previous := requestLogs.Swap(q)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = q.shutdown(ctx)
+		requestLogs.Store(previous)
+	})
+	rec := &accessInsertRecorder{}
+	rec.install(t)
+
+	const n = 30
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			serveAccessLogged(t, context.Background(), "/admin/full")
+		}()
+	}
+	wg.Wait()
+	if rows, _ := rec.snapshot(); len(rows) != n {
+		t.Fatalf("容量为 1 的队列下 %d 条日志也必须全部写库，实际 %d", n, len(rows))
+	}
+	if q.dropped.Load() != 0 || logs.count("丢弃") != 0 {
+		t.Errorf("sync 不应丢弃任何日志，实际丢弃 %d", q.dropped.Load())
+	}
+}
+
+// 退出时没来得及写库的（排空超时被放弃、队列已关闭后才到的）都落补录文件，不丢。
+func TestDelivery_SyncAbandonedOnShutdownIsSaved(t *testing.T) {
+	store, _ := useSyncDelivery(t)
+	q := newLogQueue(100, 1, (&recordingLogf{}).logf)
+	q.stopGrace = 50 * time.Millisecond
+	previous := requestLogs.Swap(q)
+	t.Cleanup(func() { requestLogs.Store(previous) })
+
+	release := make(chan struct{})
+	prevInsert := insertAccessLogs
+	insertAccessLogs = func(ctx context.Context, _ []model.AccessLog) error {
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	t.Cleanup(func() { insertAccessLogs = prevInsert; close(release) })
+
+	const n = 5
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			serveAccessLogged(t, context.Background(), "/admin/shutdown")
+		}()
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for len(q.jobs) < n-1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	_ = q.shutdown(ctx) // 排空超时：取消在写的、放弃剩下的
+	wg.Wait()
+	if got := unsavedLines(t, store); got != n {
+		t.Fatalf("退出时没写库的 %d 条都应落补录文件，实际 %d 行", n, got)
+	}
+
+	// 队列关闭之后才到的日志同样不丢。
+	serveAccessLogged(t, context.Background(), "/admin/late")
+	if got := unsavedLines(t, store); got != n+1 {
+		t.Fatalf("队列关闭后到达的日志也应落补录文件，实际 %d 行", got)
+	}
+}

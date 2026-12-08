@@ -431,17 +431,20 @@ wire:
 ### 9.4 访问日志 / 操作日志走有界队列
 
 两个日志中间件不再每个请求起一个 `go func` 写库，而是把日志交给 `app/middleware/request_log_queue.go` 的有界队列，
-由固定数量的 worker 写库：队列满时直接丢弃并计数（请求不等日志），丢弃与写库失败每分钟最多告警一条汇总；
+由固定数量的 worker 合批写库。投递方式由 `http.request_log.delivery` 决定（`app/middleware/request_log_delivery.go`）：
+默认 `sync`，请求等自己那条日志写完才返回，队列满时排队等待，写库失败或退出时没写完的落到
+`logs/request-log-unsaved.jsonl`、由后台任务补录，不丢日志；`async` 时请求不等日志，
+队列满直接丢弃并计数，丢弃与写库失败每分钟最多告警一条汇总。下面的阶段划分两种方式相同：
 进程优雅退出分四个阶段、各自计时（`app/helper/lifecycle`，由 `app/bootstrap.go` 的 `gracefulShutdown` 编排）：
 Consul 注销（选了 Consul 时）→ 入口关闭（HTTP / gRPC / TCP 同时停止接新连接，共用 `http.shutdown_timeout`，
 超时后强制断开连接，但仍在执行的 handler 不会被终止）→ 日志排空（`http.request_log.drain_timeout_seconds`，
 超时取消在写的写入、剩余日志不再写入）→ 资源关闭（`cleanupSteps` 的顺序逐步执行，每步单独限时）。
 前面的阶段慢不会占用后面阶段的预算；最坏总耗时与部署停止等待（45 秒）见项目 README 的「优雅退出」。
 新增会访问 DB / Redis 的后台任务时，把它的停止函数作为一步加进 `cleanupSteps`、排在 `components` 之前，并给出上限。
-日志队列关闭后，还在跑的 handler 再写日志会被丢弃计数。写入回调若不理会 ctx，worker 可能在资源关闭后才结束（会记录告警），
+日志队列关闭后，还在跑的 handler 再写日志：`sync` 下直接落补录文件，`async` 下被丢弃计数。写入回调若不理会 ctx，worker 可能在资源关闭后才结束（会记录告警），
 这是 Go 无法强杀协程带来的限制。
 容量、worker 数、等待时间见 `config/autoload/http/http.yaml`
-的 `http.request_log`（默认 1000 / 2 / 5 秒，对应 `.env` 的 `REQUEST_LOG_*`）。新增类似的异步写入也复用这个队列，不要再起无上限的协程。
+的 `http.request_log`（默认 1000 / 2 / 5 秒，对应 `.env` 的 `REQUEST_LOG_*`）。新增类似的日志写入也复用这个队列（中间件里调 `deliverRequestLog`，并用 `registerUnsavedLogKind` 登记补录），不要再起无上限的协程。
 
 操作日志的「结果」按响应体里的业务 code 判定（httpx 的错误响应多数是 HTTP 200 + `body.code`）：只解析响应体前 4KB，
 取不到 code 时回退到 HTTP 状态；HTTP 状态 ≥ 400 或业务 code 不在 2xx 都记「失败」。

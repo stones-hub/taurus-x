@@ -88,6 +88,7 @@ func TestGenerate_Combinations(t *testing.T) {
 			assertRBACGrantCeilingWiring(t, outDir)
 			assertDatabaseStallHardening(t, outDir)
 			assertLoginEnumerationAndClientNoiseHardening(t, outDir)
+			assertRequestLogsAreNotDropped(t, outDir)
 			assertStartupSelfCheckWiring(t, outDir)
 			assertPasswordHashing(t, outDir)
 			assertSystemPermissionOnlyPromotable(t, outDir)
@@ -447,7 +448,7 @@ func assertCookieOnlyAuthAndLogQueue(t *testing.T, outDir string) {
 	assertNoMatch(t, filepath.Join(outDir, "backend"), "HostMiddleware")
 	for _, rel := range []string{"access_log.go", "operation_log.go"} {
 		src := readFile(t, filepath.Join(app, "middleware", rel))
-		if strings.Contains(src, "go func()") || !strings.Contains(src, "enqueueRequestLog(") {
+		if strings.Contains(src, "go func()") || !strings.Contains(src, "deliverRequestLog(") {
 			t.Errorf("%s 必须走有界日志队列，不能每个请求起一个 go func", rel)
 		}
 	}
@@ -1011,6 +1012,45 @@ func assertDatabaseStallHardening(t *testing.T, outDir string) {
 		src := readFile(t, filepath.Join(backend, "app", "middleware", tc.file))
 		if !strings.Contains(src, tc.batcher) || !strings.Contains(src, "CreateBatch(ctx, entries)") {
 			t.Errorf("%s 没有走合批写库：慢盘上日志吞吐受单条提交延迟限制", tc.file)
+		}
+	}
+}
+
+// assertRequestLogsAreNotDropped 审计要求访问 / 操作日志不能丢：默认投递方式必须是 sync
+// （请求等日志写完、队列满时等待、写库失败落补录文件并自动补录），不能悄悄退回「队列满即丢弃」。
+// 实测旧实现在请求超过每秒约 400 次时开始丢日志。
+func assertRequestLogsAreNotDropped(t *testing.T, outDir string) {
+	t.Helper()
+	mw := filepath.Join(outDir, "backend", "app", "middleware")
+	for file, wants := range map[string][]string{
+		filepath.Join(mw, "request_log_delivery.go"): {
+			"requestLogAsync atomic.Bool",               // 零值即 sync
+			"currentRequestLogQueue().enqueueWait(job)", // sync 走阻塞入队
+			"func (s *unsavedLogStore) save(",
+			"func startUnsavedLogReplayer(",
+			"f.Sync()",
+		},
+		filepath.Join(mw, "request_log_queue.go"): {
+			"q.finish(job, errRequestLogQueueClosed)",        // 队列已关闭也不丢
+			"q.finishAll(groups[b], errRequestLogAbandoned)", // 退出排空超时也不丢
+			"stopReplay := startUnsavedLogReplayer(",
+		},
+		filepath.Join(mw, "access_log.go"):                                          {"deliverRequestLog(requestLogJob{", `registerUnsavedLogKind("access"`},
+		filepath.Join(mw, "operation_log.go"):                                       {"deliverRequestLog(requestLogJob{", `registerUnsavedLogKind("operation"`},
+		filepath.Join(outDir, "backend", "config", "autoload", "http", "http.yaml"): {"delivery: ${REQUEST_LOG_DELIVERY:sync}"},
+		filepath.Join(outDir, "backend", ".env.example"):                            {"REQUEST_LOG_DELIVERY=sync"},
+		filepath.Join(outDir, "README.md"):                                          {"REQUEST_LOG_DELIVERY", "request-log-unsaved.jsonl"},
+	} {
+		content := readFile(t, file)
+		for _, want := range wants {
+			if !strings.Contains(content, want) {
+				t.Errorf("%s 缺少 %q：访问 / 操作日志默认必须不丢", file, want)
+			}
+		}
+	}
+	for _, file := range []string{"access_log.go", "operation_log.go"} {
+		if strings.Contains(readFile(t, filepath.Join(mw, file)), "enqueueRequestLog(") {
+			t.Errorf("%s 不应绕过 deliverRequestLog 直接非阻塞入队（队列满会丢日志）", file)
 		}
 	}
 }

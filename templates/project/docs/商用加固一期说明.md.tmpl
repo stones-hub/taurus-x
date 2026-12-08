@@ -49,7 +49,7 @@ service 返回的错误统一由 `controller.FailByError` 输出：越权回 403
 ## 访问日志与操作日志
 
 - 操作日志的成败按响应体业务 code 判断（只解析前 4KB，取不到时回退 HTTP 状态），HTTP 200 + code≠2xx 记「失败」。
-- 两类日志进入有界队列，由固定数量 worker 写库；队列满时丢弃并计数，丢弃与写库失败每分钟最多告警一条汇总；优雅退出中日志排空是入口关闭与资源关闭之间的独立阶段、单独计时（阶段划分与总上限见 README 的「优雅退出」），排空超时取消剩余写入。HTTP 超时只代表不再等待，仍在执行的请求不会被终止，其后的日志被丢弃计数；忽略取消的写入可能在资源关闭后才结束。配置项 `http.request_log.queue_capacity` / `workers` / `drain_timeout_seconds`（默认 1000 / 2 / 5 秒，`.env` 中为 `REQUEST_LOG_QUEUE_CAPACITY` / `REQUEST_LOG_WORKERS` / `REQUEST_LOG_DRAIN_TIMEOUT_SECONDS`）。退出超时或进程被强杀时，队列里未写完的日志仍会丢失。
+- 两类日志进入有界队列，由固定数量 worker 写库；队列满时丢弃并计数，丢弃与写库失败每分钟最多告警一条汇总；优雅退出中日志排空是入口关闭与资源关闭之间的独立阶段、单独计时（阶段划分与总上限见 README 的「优雅退出」），排空超时取消剩余写入。HTTP 超时只代表不再等待，仍在执行的请求不会被终止，其后的日志被丢弃计数；忽略取消的写入可能在资源关闭后才结束。配置项 `http.request_log.queue_capacity` / `workers` / `drain_timeout_seconds`（默认 1000 / 2 / 5 秒，`.env` 中为 `REQUEST_LOG_QUEUE_CAPACITY` / `REQUEST_LOG_WORKERS` / `REQUEST_LOG_DRAIN_TIMEOUT_SECONDS`）。退出超时或进程被强杀时，队列里未写完的日志仍会丢失。以上是 `async` 投递的行为；默认投递方式已改为 `sync`（`http.request_log.delivery` / `REQUEST_LOG_DELIVERY`）：请求等日志写完才返回，队列满时等待而不丢弃，写库失败或退出时没写完的落到 `logs/request-log-unsaved.jsonl` 并自动补录，只有进程被强杀时内存里未写完的会丢，边界见 README「已知风险与待办 → 安全」第 4 条。
 
 ## Redis轮换边界
 

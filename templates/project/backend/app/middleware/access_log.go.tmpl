@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"sync"
@@ -47,8 +48,19 @@ var accessLogBatcher = &requestLogBatcher{
 	file: func(entry any) { accessLogFile.Write(formatAccessLine(entry.(*model.AccessLog))) },
 }
 
+// 登记为可补录的日志类型：写库失败时整条落到本机补录文件，数据库恢复后写回（见 request_log_delivery.go）。
+var _ = registerUnsavedLogKind("access", accessLogBatcher, func(raw []byte) (any, error) {
+	var entry model.AccessLog
+	if err := json.Unmarshal(raw, &entry); err != nil {
+		return nil, err
+	}
+	entry.LogID = 0 // 主键由数据库分配
+	return &entry, nil
+})
+
 // AccessLogMiddleware 访问日志中间件：记录每个 API 请求（method/path/状态码/IP/耗时/请求体/响应体）
-// 交给有界队列异步写入（见 request_log_queue.go），不阻塞请求；应在 JWT 之后（以便拿到用户 ID）。
+// 默认在请求返回前同步写库、失败落补录文件（不丢）；配置成 async 时交给有界队列异步写
+// （见 request_log_delivery.go / request_log_queue.go）。应在 JWT 之后（以便拿到用户 ID）。
 func AccessLogMiddleware() func(next http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -81,7 +93,7 @@ func AccessLogMiddleware() func(next http.Handler) http.Handler {
 			requestBody := redactBody(contentType, string(reqBody))
 			responseBody := redactBody(rec.Header().Get("Content-Type"), rec.body())
 
-			// 交给有界队列异步落库 + 落文件；worker 用独立 context，不受请求结束取消影响
+			// 落库 + 落文件：写库用独立 context，不受请求结束取消影响
 			entry := &model.AccessLog{
 				UserID:       userID,
 				Method:       method,
@@ -93,8 +105,10 @@ func AccessLogMiddleware() func(next http.Handler) http.Handler {
 				Query:        truncate(query, 500),
 				RequestBody:  truncate(requestBody, 4096),
 				ResponseBody: truncate(responseBody, maxBodyLogSize),
+				// 显式带上时间：写库失败后补录进去的日志要保留原始访问时间，而不是补录时间
+				CreatedAt: time.Now(),
 			}
-			enqueueRequestLog(requestLogJob{kind: "访问日志", batch: accessLogBatcher, entry: entry})
+			deliverRequestLog(requestLogJob{kind: "访问日志", batch: accessLogBatcher, entry: entry})
 		})
 	}
 }

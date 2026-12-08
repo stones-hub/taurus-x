@@ -1,0 +1,397 @@
+package middleware
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// 访问日志 / 操作日志的投递方式（http.request_log.delivery）。
+//
+//   - sync（默认）：请求返回之前，日志已经写进数据库（由队列 worker 合批提交，请求等自己那一批写完）。
+//     队列满时请求等待而不是丢弃；写库失败（数据库不可用、超时、单条被拒）或退出时没来得及写的，
+//     整条落到本机的补录文件，由后台任务在数据库恢复后自动写回数据库。
+//     代价：每个被记录的请求多等一到两次数据库提交；吞吐上限是数据库的日志写入能力，超过后请求排队变慢。
+//   - async：交给有界队列异步写（request_log_queue.go），请求不等日志；队列满、写库失败、
+//     退出时排空超时都会**丢日志**（只计数、告警）。只在能接受丢日志、需要更低延迟时使用。
+//
+// sync 模式下仍然会丢的情况：进程被强杀或断电时，还在内存里没写完的日志（正常是正在提交的那一批，
+// 毫秒级窗口；数据库卡住时最多是整个队列）；以及数据库和本机磁盘同时写不进去（此时整条日志
+// 打到进程标准输出，见 save）。要连这个窗口也消除，只能把业务写入和日志放进同一个数据库事务，
+// 那需要逐个接口改造，不在这层中间件的能力范围内。
+// 补录是「至少一次」：写库超时但数据库其实已提交、或补录中途进程被强杀时，个别日志会重复。
+const (
+	requestLogDeliveryKey = "http.request_log.delivery"
+
+	RequestLogDeliverySync  = "sync"
+	RequestLogDeliveryAsync = "async"
+
+	unsavedLogDir          = "logs"
+	unsavedLogName         = "request-log-unsaved.jsonl"
+	unsavedLogReplayPrefix = "request-log-unsaved.replaying-"
+	unsavedLogCorruptName  = "request-log-unsaved.corrupt.jsonl"
+
+	// unsavedLogReplayInterval 补录任务的检查间隔：没有待补录文件时只做一次 stat。
+	unsavedLogReplayInterval = time.Minute
+	// unsavedLogMaxConsecutiveFailures 一轮补录里连续写库失败这么多条就认为数据库还没恢复，
+	// 本轮不再尝试、剩余的原样留到下一轮；单条被数据库拒绝（比如超长）不会连续出现，不触发它。
+	unsavedLogMaxConsecutiveFailures = 3
+)
+
+// requestLogAsync 为 true 时走异步队列；零值（false）即默认的 sync。
+var requestLogAsync atomic.Bool
+
+// ResolveRequestLogDelivery 解析投递方式：留空按 sync，其它值拒绝启动
+// （拼错成别的词时悄悄退回某一种，等于把「日志会不会丢」交给运气）。
+func ResolveRequestLogDelivery(getString func(string) string) (string, error) {
+	raw := strings.ToLower(strings.TrimSpace(getString(requestLogDeliveryKey)))
+	switch raw {
+	case "", RequestLogDeliverySync:
+		return RequestLogDeliverySync, nil
+	case RequestLogDeliveryAsync:
+		return RequestLogDeliveryAsync, nil
+	}
+	return "", fmt.Errorf("配置 %s=%q 不合法：只能是 %s（默认，不丢日志）或 %s（异步，可能丢日志）",
+		requestLogDeliveryKey, raw, RequestLogDeliverySync, RequestLogDeliveryAsync)
+}
+
+// unsavedLogKind 一类可补录的日志：补录文件里的 kind 标记、对应的写入器、把 JSON 还原成条目的函数。
+type unsavedLogKind struct {
+	code   string
+	batch  *requestLogBatcher
+	decode func(raw []byte) (any, error)
+}
+
+var unsavedLogKinds []*unsavedLogKind
+
+// registerUnsavedLogKind 由各日志中间件在包初始化时登记，返回值只是为了能写成 var _ = ...。
+func registerUnsavedLogKind(code string, batch *requestLogBatcher, decode func(raw []byte) (any, error)) bool {
+	unsavedLogKinds = append(unsavedLogKinds, &unsavedLogKind{code: code, batch: batch, decode: decode})
+	return true
+}
+
+func unsavedLogKindByBatch(batch *requestLogBatcher) *unsavedLogKind {
+	for _, k := range unsavedLogKinds {
+		if k.batch == batch {
+			return k
+		}
+	}
+	return nil
+}
+
+func unsavedLogKindByCode(code string) *unsavedLogKind {
+	for _, k := range unsavedLogKinds {
+		if k.code == code {
+			return k
+		}
+	}
+	return nil
+}
+
+// requestLogSyncMaxWait sync 投递时请求最多等这么久。到点只是不再等：日志仍在队列里，
+// 之后照样写库或落补录文件，不会因此丢失（只是这段时间里进程被强杀会丢）。
+// 正常情况下等待就是一次合批提交的耗时；等到上限说明数据库卡住或积压严重。
+const requestLogSyncMaxWait = 10 * time.Second
+
+// deliverRequestLog 日志中间件的统一出口。
+//
+// sync：进队列并等到这条日志有结果（写进数据库，或写库失败后落了补录文件）才返回。
+// 写库仍由队列的 worker 合批提交——并发请求的日志合成一次提交，吞吐不被「每条一次提交」卡死；
+// 队列满时这里阻塞（背压），不丢弃。async：非阻塞入队，不等结果，可能丢。
+func deliverRequestLog(job requestLogJob) {
+	if requestLogAsync.Load() || job.batch == nil {
+		enqueueRequestLog(job)
+		return
+	}
+	job.done = make(chan struct{})
+	currentRequestLogQueue().enqueueWait(job)
+	timer := time.NewTimer(requestLogSyncMaxWait)
+	defer timer.Stop()
+	select {
+	case <-job.done:
+	case <-timer.C:
+	}
+}
+
+// saveUnsavedRequestLog 把一条没能写进数据库的日志落到补录文件。
+func saveUnsavedRequestLog(job requestLogJob, cause error) {
+	code := job.kind
+	if k := unsavedLogKindByBatch(job.batch); k != nil {
+		code = k.code
+	}
+	unsavedLogs.save(code, job.kind, job.entry, cause)
+}
+
+// unsavedLogLine 补录文件里的一行（JSON Lines）。
+type unsavedLogLine struct {
+	Kind    string          `json:"kind"`
+	SavedAt time.Time       `json:"saved_at"`
+	Cause   string          `json:"cause"`
+	Entry   json.RawMessage `json:"entry"`
+}
+
+// unsavedLogStore 写库失败的日志的本机落脚点 + 补录。
+//
+// 文件都在 logs/ 下（与访问 / 操作日志文件同目录，Docker 部署时这个目录挂在宿主机上）：
+//   - request-log-unsaved.jsonl            新落下来、还没开始补录的；
+//   - request-log-unsaved.replaying-*.jsonl 正在补录或上一轮没补完的；
+//   - request-log-unsaved.corrupt.jsonl     解析不了的行（文件被改坏、半行），留给人工处理，不再重试。
+//
+// 补录是「至少一次」：进程在一轮补录中途被强杀，重启后这个文件会从头再补，已写进库的几条会重复。
+type unsavedLogStore struct {
+	dir  string
+	logf func(format string, args ...any)
+
+	mu        sync.Mutex // 保护补录文件的追加与改名
+	needBreak bool       // 上次追加失败可能留下半行，下次追加先补一个换行
+	replayMu  sync.Mutex // 同一时间只跑一轮补录
+
+	saved      atomic.Uint64
+	unwritable atomic.Uint64
+	warn       throttle
+}
+
+var unsavedLogs = newUnsavedLogStore(unsavedLogDir, nil)
+
+func newUnsavedLogStore(dir string, logf func(format string, args ...any)) *unsavedLogStore {
+	if logf == nil {
+		logf = log.Printf
+	}
+	return &unsavedLogStore{dir: dir, logf: logf, warn: throttle{interval: requestLogWarnInterval}}
+}
+
+func (s *unsavedLogStore) mainPath() string { return filepath.Join(s.dir, unsavedLogName) }
+
+// save 把一条没能写库的日志整条落到补录文件（写完即 fsync）。
+// 连补录文件也写不进去时（磁盘满、目录不可写），把整条内容打到进程日志：这是最后的落脚点，
+// 不限频——每一条都必须留下痕迹。
+func (s *unsavedLogStore) save(code, kindName string, entry any, cause error) {
+	raw, err := json.Marshal(entry)
+	var line []byte
+	if err == nil {
+		line, err = json.Marshal(unsavedLogLine{Kind: code, SavedAt: time.Now(), Cause: cause.Error(), Entry: raw})
+	}
+	if err == nil {
+		err = s.appendLine(s.mainPath(), line)
+	}
+	if err != nil {
+		total := s.unwritable.Add(1)
+		s.logf("【日志可能丢失】%s写库失败（%v），补录文件 %s 也写不进去（%v），累计 %d 条。本条内容: %s\n",
+			kindName, cause, s.mainPath(), err, total, raw)
+		return
+	}
+	total := s.saved.Add(1)
+	if n, ok := s.warn.hit(time.Now()); ok {
+		s.logf("%d 条请求日志没能写入数据库（最近一条是%s: %v），已保存到 %s（累计 %d 条），数据库恢复后自动补录\n",
+			n, kindName, cause, s.mainPath(), total)
+	}
+}
+
+func (s *unsavedLogStore) appendLine(path string, line []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := os.MkdirAll(s.dir, 0o750); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	buf := make([]byte, 0, len(line)+2)
+	if s.needBreak {
+		buf = append(buf, '\n')
+	}
+	buf = append(append(buf, line...), '\n')
+	if _, err = f.Write(buf); err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	s.needBreak = err != nil
+	return err
+}
+
+// rotate 把新落下来的文件改名成待补录文件，返回全部待补录文件（按文件名即时间排序）。
+func (s *unsavedLogStore) rotate() []string {
+	s.mu.Lock()
+	if st, err := os.Stat(s.mainPath()); err == nil && st.Size() > 0 {
+		target := filepath.Join(s.dir, fmt.Sprintf("%s%020d.jsonl", unsavedLogReplayPrefix, time.Now().UnixNano()))
+		if err := os.Rename(s.mainPath(), target); err != nil {
+			s.logf("请求日志补录：改名 %s 失败: %v\n", s.mainPath(), err)
+		}
+	}
+	s.mu.Unlock()
+	files, _ := filepath.Glob(filepath.Join(s.dir, unsavedLogReplayPrefix+"*.jsonl"))
+	sort.Strings(files)
+	return files
+}
+
+// hasPending 有没有待补录的内容（只做 stat / glob，不读文件）。
+func (s *unsavedLogStore) hasPending() bool {
+	if st, err := os.Stat(s.mainPath()); err == nil && st.Size() > 0 {
+		return true
+	}
+	files, _ := filepath.Glob(filepath.Join(s.dir, unsavedLogReplayPrefix+"*.jsonl"))
+	return len(files) > 0
+}
+
+// replay 跑一轮补录：逐条写回数据库，写不进去的留在文件里等下一轮。
+// 返回本轮写进数据库的条数和仍待补录的条数。
+func (s *unsavedLogStore) replay(ctx context.Context) (imported, kept int) {
+	s.replayMu.Lock()
+	defer s.replayMu.Unlock()
+
+	failures := 0
+	for _, path := range s.rotate() {
+		im, kp, err := s.replayFile(ctx, path, &failures)
+		imported += im
+		kept += kp
+		if err != nil {
+			s.logf("请求日志补录：处理 %s 出错（文件保留，下一轮重试）: %v\n", path, err)
+		}
+	}
+	if imported > 0 || kept > 0 {
+		s.logf("请求日志补录：本轮写入数据库 %d 条，仍待补录 %d 条\n", imported, kept)
+	}
+	return imported, kept
+}
+
+// replayFile 补录一个文件：流式读（文件可能很大），没补进去的行写到临时文件，最后原子替换原文件；
+// 全部补完则删除。出错返回时原文件保持不动。
+func (s *unsavedLogStore) replayFile(ctx context.Context, path string, failures *int) (imported, kept int, err error) {
+	in, err := os.Open(path)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer in.Close()
+
+	tmpPath := path + ".tmp"
+	out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return 0, 0, err
+	}
+	discard := func() {
+		_ = out.Close()
+		_ = os.Remove(tmpPath)
+	}
+
+	reader := bufio.NewReaderSize(in, 64*1024)
+	for {
+		line, readErr := reader.ReadBytes('\n')
+		line = bytes.TrimSpace(line)
+		if len(line) > 0 {
+			if s.replayLine(ctx, line, failures) {
+				imported++
+			} else {
+				kept++
+				if _, werr := out.Write(append(line, '\n')); werr != nil {
+					discard()
+					return imported, kept, werr
+				}
+			}
+		}
+		if readErr != nil {
+			if !errors.Is(readErr, io.EOF) {
+				discard()
+				return imported, kept, readErr
+			}
+			break
+		}
+	}
+
+	if kept == 0 {
+		discard()
+		return imported, 0, os.Remove(path)
+	}
+	if err = out.Sync(); err == nil {
+		err = out.Close()
+	} else {
+		_ = out.Close()
+	}
+	if err != nil {
+		_ = os.Remove(tmpPath)
+		return imported, kept, err
+	}
+	return imported, kept, os.Rename(tmpPath, path)
+}
+
+// replayLine 补录一行，返回 true 表示这一行已经处理完（写进数据库，或解析不了已移到 corrupt 文件），
+// false 表示要留在文件里等下一轮。
+func (s *unsavedLogStore) replayLine(ctx context.Context, line []byte, failures *int) bool {
+	if ctx.Err() != nil || *failures >= unsavedLogMaxConsecutiveFailures {
+		return false
+	}
+	var rec unsavedLogLine
+	var entry any
+	err := json.Unmarshal(line, &rec)
+	var kind *unsavedLogKind
+	if err == nil {
+		if kind = unsavedLogKindByCode(rec.Kind); kind == nil {
+			err = fmt.Errorf("未知的日志类型 %q", rec.Kind)
+		} else {
+			entry, err = kind.decode(rec.Entry)
+		}
+	}
+	if err != nil {
+		// 解析不了的行重试也没用：移到 corrupt 文件留给人工，移不过去就继续留在原文件。
+		if werr := s.appendLine(filepath.Join(s.dir, unsavedLogCorruptName), line); werr != nil {
+			return false
+		}
+		s.logf("请求日志补录：有一行解析不了（%v），已移到 %s\n", err, filepath.Join(s.dir, unsavedLogCorruptName))
+		return true
+	}
+
+	writeCtx, cancel := context.WithTimeout(ctx, requestLogWriteTimeout)
+	err = safeLogCall(func() error { return kind.batch.insert(writeCtx, []any{entry}) })
+	cancel()
+	if err != nil {
+		*failures++
+		return false
+	}
+	*failures = 0
+	return true
+}
+
+// startUnsavedLogReplayer 启动补录任务：启动后立即检查一次（上次运行留下的），之后按间隔检查。
+// 返回的 stop 取消在跑的补录并等它结束（最多等到 ctx 到期）；必须在数据库关闭之前调用。
+func startUnsavedLogReplayer(s *unsavedLogStore, interval time.Duration) (stop func(ctx context.Context)) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		timer := time.NewTimer(0)
+		defer timer.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+			}
+			if s.hasPending() {
+				s.replay(ctx)
+			}
+			timer.Reset(interval)
+		}
+	}()
+	var once sync.Once
+	return func(waitCtx context.Context) {
+		once.Do(cancel)
+		select {
+		case <-done:
+		case <-waitCtx.Done():
+		}
+	}
+}

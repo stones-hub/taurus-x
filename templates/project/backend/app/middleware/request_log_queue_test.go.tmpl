@@ -47,11 +47,14 @@ func useRequestLogQueue(t *testing.T, q *logQueue) {
 	t.Helper()
 	trustedProxiesOnce.Do(func() { trustedProxiesList = nil })
 	previous := requestLogs.Swap(q)
+	// 用到队列的测试测的都是 async 投递；默认的 sync 不经过队列（见 request_log_delivery.go）。
+	previousAsync := requestLogAsync.Swap(true)
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
 		_ = q.shutdown(ctx)
 		requestLogs.Store(previous)
+		requestLogAsync.Store(previousAsync)
 	})
 }
 

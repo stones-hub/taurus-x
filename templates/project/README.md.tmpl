@@ -102,6 +102,7 @@
 | `TRUSTED_PROXIES`、`AUTH_TRUSTED_ORIGINS`、`JWT_COOKIE_SECURE` | 反向代理 / HTTPS 部署时设置，见 3.4 |
 | `ADMIN_RATE_LIMIT_BURST` / `ADMIN_RATE_LIMIT_PER_SECOND` | 后台接口按 IP 限流，默认 `300` / `10`；两项都填 `0` 关闭；负数、非整数、只有一项为 `0` 或每秒超过 `10000` 时拒绝启动 |
 | `LOG_RETENTION_DAYS` | 日志表保留天数，默认 `180`，`0` 不清理；负数或非数字拒绝启动 |
+| `REQUEST_LOG_DELIVERY` | 访问 / 操作日志的写入方式：`sync`（默认）请求返回前日志已写进数据库，写库失败时落到 `backend/logs/request-log-unsaved.jsonl`、数据库恢复后自动补录，**不丢日志**；`async` 异步写、延迟更低，但队列满 / 写库失败 / 退出超时会丢日志。其它值拒绝启动。见「已知风险与待办 → 安全」第 4 条 |
 | `HTTP_SHUTDOWN_TIMEOUT_SECONDS`、`REQUEST_LOG_*` | 退出时等在途请求（默认 5，1~10 秒）、访问 / 操作日志队列容量 / worker / 排空秒数（默认 1000 / 2 / 5）；越界拒绝启动 |
 
 ### 3.3 写法限制与文件权限
@@ -767,7 +768,7 @@ cp -a ~/{{ .ProjectName }}-rollback/<旧版本>/dist /data/app/frontend/dist
 1. **`.env.local` / `.env` 必须留在版本库外**（已在 `.gitignore`），权限 `600`（原生部署 `640`、属组为运行组）。
 2. **`/admin/user/bind-mobile`、`unbind-mobile` 仍挂在接口权限链上**：普通角色不配 209、210 两条接口权限就绑不了自己的手机号。要移出时同时删掉 `init.sql` 里这两行并改 `routes.go` 的中间件链。
 3. **限流是单机内存实现，后台接口没有全站总额度**：多实例时总额度按实例数放大；要卡全站总量请在入口层（Nginx / WAF）做。多人共用一个出口 IP 时共享每 IP 的额度。
-4. **访问 / 操作日志走容量有限的队列异步写库**：队列满时新日志直接丢弃（计数并每分钟最多告警一条），退出排空超时、HTTP 超时后仍在跑的请求、进程被强杀时，未写完的日志会丢失。积压时 worker 把队列里已有的日志合成一条多值 INSERT 写入（每批最多 100 条、一次提交），慢盘上吞吐不再受「每条一次提交」限制；空闲时单条照常立即写，不额外等待。合批里有一条写不进去时逐条重试，只丢那一条；库卡住导致整批超时时整批计为写失败。worker 手里正在合批的日志不占队列容量，日志占用的内存上限约为「队列容量 + worker 数 × 100」条。
+4. **访问 / 操作日志默认不丢（`REQUEST_LOG_DELIVERY=sync`），但有边界**：请求返回前日志已写进数据库——日志进容量有限的队列，worker 把队列里已有的合成一条多值 INSERT（每批最多 100 条、一次提交），请求等自己那一批写完才返回；队列满时请求排队等待，不丢弃。写库失败（数据库不可用、超时、单条被拒）、退出排空超时没写完的，整条落到 `backend/logs/request-log-unsaved.jsonl`（权限 600，内容与入库的一致、已脱敏），后台任务每分钟检查一次，数据库恢复后自动写回并保留原始时间，不需要重启；解析不了的行移到 `request-log-unsaved.corrupt.jsonl` 留给人工。需要知道的边界：① 进程被强杀 / 断电时还在内存里没写完的日志会丢（正常是正在提交的那一批，数据库卡住时最多是整个队列）；② 数据库和本机磁盘同时写不进去时，整条日志打到进程标准输出，日志里搜「日志可能丢失」；③ 补录是「至少一次」，写库超时但其实已提交、或补录中途被强杀时个别日志会重复；④ Docker 部署时补录文件在挂到宿主机的 `docker-data/logs/` 下，**删容器不丢，删这个目录会丢**，多实例各补各的；⑤ 代价是每个被记录的请求多等一到两次数据库提交：SSD 上几毫秒；**磁盘同步写很慢的机器（一次 fsync 几十毫秒的虚拟盘）上每个请求会慢 100～500 毫秒**，这种环境先换盘，或评估后把 MySQL 的 `innodb_flush_log_at_trx_commit` / `sync_binlog` 调松；⑥ 超过数据库的日志写入能力后请求排队变慢而不是丢日志。能接受丢日志、要更低延迟时设 `REQUEST_LOG_DELIVERY=async`：队列满时新日志直接丢弃（计数并每分钟最多告警一条），写库失败、退出排空超时、进程被强杀时未写完的日志都会丢失。
 5. **应用内不做来源 IP 白名单**：见 6.3「按 IP 限制后台访问」。
 6. **Docker 编排默认值只适合起步**：app 端口绑定所有网卡；MySQL / Redis 没有对宿主映射端口，Redis 没有密码，只靠容器网络隔离；MySQL 的 root 只允许容器内本机登录（`MYSQL_ROOT_HOST=localhost`，应用用专用账号）——这一项只在**首次初始化数据卷**时生效，用旧版本模板建过库的部署仍有 `root@'%'`，先 `docker exec -it {{ .ProjectName }}-mysql mysql -uroot -p -e "SELECT user, host FROM mysql.user WHERE user='root'"` 确认存在 `root@localhost`，再执行 `DROP USER 'root'@'%';`；能执行 `docker` 命令的人可以看到容器环境变量里的密码。{{ if .Has.consul }}compose 内置的 Consul 是 dev 模式、没有 ACL。{{ end }}
 

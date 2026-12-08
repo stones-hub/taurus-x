@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -48,8 +49,18 @@ var operationLogBatcher = &requestLogBatcher{
 	file: func(entry any) { operationLogFile.Write(formatOperationLine(entry.(*model.OperationLog))) },
 }
 
+// 登记为可补录的日志类型（见 request_log_delivery.go）。
+var _ = registerUnsavedLogKind("operation", operationLogBatcher, func(raw []byte) (any, error) {
+	var entry model.OperationLog
+	if err := json.Unmarshal(raw, &entry); err != nil {
+		return nil, err
+	}
+	entry.LogID = 0 // 主键由数据库分配
+	return &entry, nil
+})
+
 // OperationLogMiddleware 操作日志中间件：记录写操作（POST/PUT/PATCH/DELETE）
-// 记录用户/方法/路径/动作/资源/IP/状态码/请求体/结果，交给有界队列异步写入（见 request_log_queue.go）。
+// 记录用户/方法/路径/动作/资源/IP/状态码/请求体/结果，默认请求返回前同步写库、失败落补录文件；async 时交给有界队列（见 request_log_delivery.go）。
 // 成败按响应体里的业务 code 判断（httpx 的错误响应多数是 HTTP 200 + body.code），见 operationResult。
 // 应在 JWT + Permission 之后（以便拿到用户 ID 与判定结果）。
 func OperationLogMiddleware() func(next http.Handler) http.Handler {
@@ -101,7 +112,7 @@ func OperationLogMiddleware() func(next http.Handler) http.Handler {
 				ErrorMsg:     "",
 				CreatedAt:    time.Now(),
 			}
-			enqueueRequestLog(requestLogJob{kind: "操作日志", batch: operationLogBatcher, entry: entry})
+			deliverRequestLog(requestLogJob{kind: "操作日志", batch: operationLogBatcher, entry: entry})
 		})
 	}
 }
