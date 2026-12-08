@@ -64,7 +64,7 @@ var All = []Component{
 	{
 		Name:        "tcp",
 		Package:     "github.com/stones-hub/taurus-pro-tcp",
-		Version:     "v0.2.0",
+		Version:     "v0.2.1",
 		Description: "TCP 服务端：独立端口，与 HTTP 一起启动和关闭",
 	},
 	{

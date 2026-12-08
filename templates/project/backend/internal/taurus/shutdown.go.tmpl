@@ -237,7 +237,7 @@ func ForceStopGRPC(srv *grpcserver.Server) error {
 {{- end }}
 {{- if .Has.tcp }}
 
-// tcpContextStopper taurus-pro-tcp v0.2.0（生成项目默认依赖的版本）增加的 StopContext：Stop 只同步关闭
+// tcpContextStopper taurus-pro-tcp v0.2.0 起提供的 StopContext：Stop 只同步关闭
 // 监听和连接的 socket（不调用用户回调），StopContext 再在 ctx 内等连接处理协程（含 OnMessage / OnClose）退出。
 // 用类型断言探测，降级到旧版本照常编译、回落到下面的旧路径。
 type tcpContextStopper interface {

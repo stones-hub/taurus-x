@@ -169,6 +169,11 @@ v0.8.0 及更早版本生成的项目，访问日志和操作日志走异步队�
 - 仍然会丢的情况只有进程被强杀 / 断电时内存里还没写完的日志，详见生成项目 README「已知风险与待办 → 安全」第 4 条。
 - 能接受丢日志、要更低延迟时设 `REQUEST_LOG_DELIVERY=async` 恢复旧行为。
 
+同一版本还有两处与 TCP / gRPC 组件有关的变化：
+
+- **TCP 组件库升到 `taurus-pro-tcp` v0.2.1**：v0.2.0 会把每条收到的消息完整内容写进进程标准输出（消息体里的密码、令牌会明文进日志，日志体积也随消息量膨胀）。已有项目选了 tcp 组件的，在 `backend/` 下执行 `go get github.com/stones-hub/taurus-pro-tcp@v0.2.1 && go mod tidy` 后重新构建即可，无需改代码。
+- **补上 gRPC service 的注册说明**：在 `app/hooks/hook.go` 的 `StartHook()` 里注册到 `taurus.Container.GRPC.Server()`，见 `backend/config/autoload/grpc/grpc.yaml` 顶部注释。只是文档，行为没有变化。
+
 ## 6. 生成项目
 
 ### 6.1 运行与交互

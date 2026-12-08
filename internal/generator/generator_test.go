@@ -633,11 +633,14 @@ func assertShutdownOrchestration(t *testing.T, outDir string, selected []string)
 		if !containsAll(tcpYAML, []string{"被 app 直接或间接导入的包（例如 app/hooks）", "只被 main 导入的包", "启动照常成功", "回退到组件自带的 default"}) || strings.Contains(tcpYAML, "启动会因为找不到 handler 失败") {
 			t.Error("tcp.yaml 应说明 handler 必须在被 app 导入的包初始化期间注册、太晚注册或未注册静默回退 default")
 		}
-		// 真实收发测试确认的库行为：每条消息全文进标准输出、超限消息丢弃不回复、超速延后不丢
+		// 真实收发测试确认的库行为：超限消息丢弃不回复、超速延后不丢；v0.2.1 起库不再把消息全文写进日志
 		for name, text := range map[string]string{"tcp.yaml": tcpYAML, "README.md": readme} {
-			if !containsAll(text, []string{"完整内容", "标准输出", "敏感内容", "max_message_size", "rate_limiter"}) {
-				t.Errorf("%s 应说明 TCP 组件把消息全文写进标准输出，以及超限 / 超速消息的处理方式", name)
+			if !containsAll(text, []string{"max_message_size", "rate_limiter", "不记录消息内容"}) {
+				t.Errorf("%s 应说明超限 / 超速消息的处理方式，以及日志不记录消息内容", name)
 			}
+		}
+		if goMod := readFile(t, filepath.Join(backend, "go.mod")); !strings.Contains(goMod, "github.com/stones-hub/taurus-pro-tcp v0.2.1") {
+			t.Error("taurus-pro-tcp 应为 v0.2.1 或更高：v0.2.0 把每条消息全文写进标准输出")
 		}
 	}
 	if contains(selected, "grpc") {

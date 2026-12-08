@@ -772,7 +772,7 @@ cp -a ~/{{ .ProjectName }}-rollback/<旧版本>/dist /data/app/frontend/dist
 5. **应用内不做来源 IP 白名单**：见 6.3「按 IP 限制后台访问」。
 6. **Docker 编排默认值只适合起步**：app 端口绑定所有网卡；MySQL / Redis 没有对宿主映射端口，Redis 没有密码，只靠容器网络隔离；MySQL 的 root 只允许容器内本机登录（`MYSQL_ROOT_HOST=localhost`，应用用专用账号）——这一项只在**首次初始化数据卷**时生效，用旧版本模板建过库的部署仍有 `root@'%'`，先 `docker exec -it {{ .ProjectName }}-mysql mysql -uroot -p -e "SELECT user, host FROM mysql.user WHERE user='root'"` 确认存在 `root@localhost`，再执行 `DROP USER 'root'@'%';`；能执行 `docker` 命令的人可以看到容器环境变量里的密码。{{ if .Has.consul }}compose 内置的 Consul 是 dev 模式、没有 ACL。{{ end }}
 {{- if .Has.tcp }}
-7. **TCP 组件会把每条收到的消息完整内容写进进程标准输出**：这是组件库 `taurus-pro-tcp` v0.2.0 自身的行为（每条消息一行，含消息体），生成的项目关不掉。在库修复前，不要让 TCP 消息体携带密码、令牌、证件号等敏感内容，并按消息量评估标准输出日志的体积和保留策略。另外两个容易误判的行为：超过 `max_message_size` 的消息被直接丢弃、连接保留、发送方收不到任何回复；超过 `rate_limiter` 的消息不会丢，按速率延后处理。
+7. **TCP 组件两个容易误判的行为**：超过 `max_message_size` 的消息被直接丢弃、连接保留、发送方收不到任何回复；超过 `rate_limiter` 的消息不会丢，按速率延后处理。组件库自己的日志只记录连接号、丢弃字节数和错误，不记录消息内容（`taurus-pro-tcp` v0.2.1 起；v0.2.0 会把每条消息全文写进标准输出，用旧版本生成的项目请把 `backend/go.mod` 里的版本升到 v0.2.1）；你自己的 handler 里同样不要把消息体原样打进日志。
 {{- end }}
 
 ### 优雅退出
