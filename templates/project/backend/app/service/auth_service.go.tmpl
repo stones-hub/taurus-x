@@ -19,10 +19,36 @@ import (
 // ErrLoginBackend 登录校验时数据库等基础设施出错。详细原因只进服务端日志，不回给客户端。
 var ErrLoginBackend = errors.New("登录服务暂时不可用")
 
-// loginRejection 凭证或账号状态导致的登录拒绝，文本可以直接展示给用户。
-type loginRejection string
+// loginRejection 凭证或账号状态导致的登录拒绝。
+//
+// public 回给客户端，audit 写进管理端可见的登录日志（为空时与 public 相同）。
+// 两者分开是为了防账号枚举：凡是「还没证明自己知道密码」的拒绝，对外一律是
+// 「用户名或密码错误」，但管理员排查时仍要看到真实原因（比如该账号没有密码登录方式）。
+type loginRejection struct {
+	public string
+	audit  string
+}
 
-func (e loginRejection) Error() string { return string(e) }
+func (e loginRejection) Error() string { return e.public }
+
+// errBadCredentials 用户不存在 / 没有密码登录方式 / 密码错误时对外统一的文案。
+const errBadCredentials = "用户名或密码错误"
+
+func rejectLogin(public string) error { return loginRejection{public: public} }
+
+// rejectBadCredentials 对外统一为「用户名或密码错误」，audit 记真实原因。
+func rejectBadCredentials(audit string) error {
+	return loginRejection{public: errBadCredentials, audit: audit}
+}
+
+// LoginAuditReason 登录被拒时写进登录日志的原因；err 不是登录拒绝时返回 err.Error()。
+func LoginAuditReason(err error) string {
+	var rejected loginRejection
+	if errors.As(err, &rejected) && rejected.audit != "" {
+		return rejected.audit
+	}
+	return err.Error()
+}
 
 // AuthService 账号认证与个人信息服务
 type AuthService struct {
@@ -70,8 +96,12 @@ func (s *AuthService) PasswordLogin(ctx context.Context, account, password strin
 		if err != nil {
 			return err
 		}
+		// 防账号枚举：账号是否存在、有没有密码登录方式、是否被禁用，都只能在密码
+		// 校验通过之后才对外区分。前两种情况也照样跑一次等价耗时的 bcrypt，
+		// 否则「不存在的账号立刻返回、存在的账号慢 50~100ms」本身就泄漏了账号是否存在。
 		if u == nil {
-			return loginRejection("用户名或密码错误")
+			helper.SimulatePasswordCheck(password)
+			return rejectBadCredentials(errBadCredentials)
 		}
 
 		login, err := tx.UserLogin().FindByUserIDAndLoginTypeAnyStatus(ctx, u.UserID, string(constants.LoginTypeUsername))
@@ -79,21 +109,23 @@ func (s *AuthService) PasswordLogin(ctx context.Context, account, password strin
 			return err
 		}
 		if login == nil {
-			return loginRejection("请用其他方式登录后设置密码")
-		}
-
-		if login.Status != constants.LoginMethodStatusEnabled || u.Status != constants.UserStatusEnabled {
-			return loginRejection("账号状态非法")
+			helper.SimulatePasswordCheck(password)
+			return rejectBadCredentials("未设置用户名密码登录方式")
 		}
 
 		if !helper.VerifyPassword(password, login.LoginCredential, login.Salt) {
-			return loginRejection("用户名或密码错误")
+			return rejectBadCredentials(errBadCredentials)
+		}
+
+		// 密码已证明正确，这时再告诉对方账号状态不会泄漏任何他不知道的东西
+		if login.Status != constants.LoginMethodStatusEnabled || u.Status != constants.UserStatusEnabled {
+			return rejectLogin("账号状态非法")
 		}
 
 		// auth_version 列的默认值是 1，读到 <=0 说明数据被改坏或列缺失：
 		// 这种情况下签出来的会话无法被吊销，宁可拒绝登录（fail closed）。
 		if u.AuthVersion <= 0 {
-			return loginRejection("账号认证状态异常，请联系管理员")
+			return rejectLogin("账号认证状态异常，请联系管理员")
 		}
 
 		if helper.NeedsRehash(login.LoginCredential) {
@@ -245,6 +277,12 @@ func (s *AuthService) ChangePassword(ctx context.Context, userID uint64, req *dt
 	}
 	if err := helper.ValidatePasswordStrength(req.NewPassword); err != nil {
 		return err
+	}
+	// 新旧相同的「改密」除了把该用户所有会话踢下线之外什么也没改变，直接拒绝。
+	// 这里比较的是请求里的两个明文：旧密码是否正确仍在事务里校验，
+	// 所以这个判断不会向不知道旧密码的人泄漏任何信息。
+	if req.NewPassword == req.OldPassword {
+		return helper.NewBizError("新密码不能与原密码相同")
 	}
 	// bcrypt 故意是慢的（cost=10 约 50~100ms），放进事务里就等于让事务多持 100ms
 	// 的行锁 —— 本人用户行此时已被 FOR UPDATE 锁住，期间该用户的任何写操作

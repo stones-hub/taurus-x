@@ -93,7 +93,7 @@ func (c *AuthController) Login(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		// 账号不存在时归属到 user_id=0，日志仍然要留：
 		// 「某个 IP 在猜不存在的账号」本身就是要观测的信号。
-		c.recordLoginFailureByName(r, req.Username, err.Error())
+		c.recordLoginFailureByName(r, req.Username, service.LoginAuditReason(err))
 		Fail(w, http.StatusUnauthorized, err.Error())
 		return
 	}

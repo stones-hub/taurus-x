@@ -6,7 +6,7 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { apiLogin, apiMe, apiLogout, apiRefresh } from '../api/auth'
-import { createSessionActions, registerLocalReset } from './session'
+import { createSessionActions, crossTabLock, registerLocalReset } from './session'
 import { usePermissionStore } from './permission'
 import { clearSessionHint, hasSessionHint } from '../utils/auth-hint'
 import type { LoginRequest, UserInfo } from '../types'
@@ -43,6 +43,8 @@ export const useAuthStore = defineStore('auth', () => {
     // 刷新后新令牌与续期后的 CSRF Cookie 由后端通过 Set-Cookie 写入，前端无需保存任何东西。
     save: () => {},
     active: () => hasSessionHint(),
+    // 刷新 / 退出在所有标签页之间串行：同一令牌并发刷新只有一个能成功
+    lock: crossTabLock('auth-session'),
   })
 
   return { user, login, loadMe, logout, refresh, clearLocal }

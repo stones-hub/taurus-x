@@ -83,6 +83,11 @@ async function onChangePassword() {
     ElMessage.warning('两次输入的新密码不一致')
     return
   }
+  // 后端同样会拒绝；前端先拦一次，免得用户白等一个请求
+  if (passwordForm.new_password === passwordForm.old_password) {
+    ElMessage.warning('新密码不能与原密码相同')
+    return
+  }
   passwordLoading.value = true
   try {
     await apiChangePassword({

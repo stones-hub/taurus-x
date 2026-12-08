@@ -87,6 +87,7 @@ func TestGenerate_Combinations(t *testing.T) {
 			assertUserManageGuardWiring(t, outDir)
 			assertRBACGrantCeilingWiring(t, outDir)
 			assertDatabaseStallHardening(t, outDir)
+			assertLoginEnumerationAndClientNoiseHardening(t, outDir)
 			assertStartupSelfCheckWiring(t, outDir)
 			assertPasswordHashing(t, outDir)
 			assertSystemPermissionOnlyPromotable(t, outDir)
@@ -376,6 +377,10 @@ func assertGoFilesFormatted(t *testing.T, outDir string) {
 // 它先清本地登录态、再带 reason=password_changed 跳登录页，「请重新登录」的提示由登录页按 reason 显示。
 func assertPasswordChangeRelogin(t *testing.T, outDir string) {
 	t.Helper()
+	if !strings.Contains(readFile(t, filepath.Join(outDir, "docker-compose.yml")), "MYSQL_ROOT_HOST: localhost") {
+		t.Error("compose 的 MySQL 仍会建 root@'%'：同一 docker 网络内可用 root 远程连接")
+	}
+
 	frontend := filepath.Join(outDir, "frontend", "src")
 	profile := readFile(t, filepath.Join(frontend, "views", "profile", "index.vue"))
 	body := funcBody(profile, "async function onChangePassword(")
@@ -1014,6 +1019,35 @@ func assertDatabaseStallHardening(t *testing.T, outDir string) {
 		if !strings.Contains(src, tc.batcher) || !strings.Contains(src, "CreateBatch(ctx, entries)") {
 			t.Errorf("%s 没有走合批写库：慢盘上日志吞吐受单条提交延迟限制", tc.file)
 		}
+	}
+}
+
+// assertLoginEnumerationAndClientNoiseHardening E2E 低风险项的结构钉子：
+//   - 账号状态只能在密码校验通过后对外区分，账号不存在 / 无密码登录方式也要跑等价 bcrypt；
+//   - 自助改密拒绝新旧密码相同；
+//   - compose 的 MySQL root 只允许容器内本机登录；
+//   - 前端错误上报过滤 ResizeObserver 告警；刷新 / 退出跨标签页串行。
+func assertLoginEnumerationAndClientNoiseHardening(t *testing.T, outDir string) {
+	t.Helper()
+	authSvc := readFile(t, filepath.Join(outDir, "backend", "app", "service", "auth_service.go"))
+	login := funcBody(authSvc, "func (s *AuthService) PasswordLogin(")
+	verify, status := strings.Index(login, "helper.VerifyPassword("), strings.Index(login, `rejectLogin("账号状态非法")`)
+	if verify < 0 || status < 0 || status < verify {
+		t.Error("登录在校验密码之前就提示账号状态：可据此枚举被禁用的账号")
+	}
+	if strings.Count(login, "helper.SimulatePasswordCheck(password)") < 2 {
+		t.Error("账号不存在 / 无密码登录方式时没有做等价耗时的 bcrypt：可按响应时间枚举账号")
+	}
+	if !strings.Contains(funcBody(authSvc, "func (s *AuthService) ChangePassword("), "req.NewPassword == req.OldPassword") {
+		t.Error("自助改密没有拒绝新旧密码相同")
+	}
+
+	frontend := filepath.Join(outDir, "frontend", "src")
+	if !strings.Contains(readFile(t, filepath.Join(frontend, "utils", "frontError.ts")), "if (isBenignBrowserNoise(e.message)) return") {
+		t.Error("前端错误上报没有过滤 ResizeObserver 告警")
+	}
+	if !strings.Contains(readFile(t, filepath.Join(frontend, "store", "auth.ts")), "lock: crossTabLock(") {
+		t.Error("会话刷新没有跨标签页串行：多标签页同时刷新会互相踢下线")
 	}
 }
 

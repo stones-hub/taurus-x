@@ -30,6 +30,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 
 	sqlmock "github.com/DATA-DOG/go-sqlmock"
@@ -1016,6 +1017,24 @@ func TestChangePassword_SuperAdminSelfServiceStillWorks(t *testing.T) {
 
 		if got := respCode(t, rec); got == http.StatusOK {
 			t.Error("旧密码错误时不能改密成功")
+		}
+		assertNoUnexpectedSQL(t, mock)
+	})
+
+	// 新旧相同的改密唯一的效果是把本人所有会话踢下线：在进事务之前就拒绝，零 SQL
+	t.Run("新密码与原密码相同则拒绝且零 SQL", func(t *testing.T) {
+		c, mock := newUserController(t)
+
+		rec := httptest.NewRecorder()
+		c.ChangePassword(rec, jwtRequest(t, operatorSuperID, dto.ChangePasswordRequest{
+			OldPassword: "Same1pass", NewPassword: "Same1pass",
+		}))
+
+		if got := respCode(t, rec); got == http.StatusOK {
+			t.Error("新旧密码相同时不能改密成功")
+		}
+		if !strings.Contains(rec.Body.String(), "新密码不能与原密码相同") {
+			t.Errorf("应提示新旧密码相同，实际 body = %s", rec.Body.String())
 		}
 		assertNoUnexpectedSQL(t, mock)
 	})

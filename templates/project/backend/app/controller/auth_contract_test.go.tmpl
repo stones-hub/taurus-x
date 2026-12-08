@@ -440,7 +440,7 @@ func policyMessage(t *testing.T, recorder *httptest.ResponseRecorder) string {
 }
 
 // TestLoginRejectionsKeepMessageAndBackendErrorsDoNot 登录失败的两类响应：
-// 凭证 / 账号状态被拒返回 401 和原文案；事务中途的查询出错返回 500 通用提示，不泄漏内部错误。
+// 凭证 / 账号状态被拒返回 401（账号状态只在密码正确后才对外区分）；事务中途的查询出错返回 500 通用提示，不泄漏内部错误。
 func TestLoginRejectionsKeepMessageAndBackendErrorsDoNot(t *testing.T) {
 	hash, err := helper.HashPassword("policy-password-0001")
 	if err != nil {
@@ -489,6 +489,27 @@ func TestLoginRejectionsKeepMessageAndBackendErrorsDoNot(t *testing.T) {
 			},
 			lookup: userRow(0), logUser: 7,
 			reason: "账号状态非法", code: 401, message: "账号状态非法",
+		},
+		{
+			// 防枚举：没证明知道密码之前，禁用账号和不存在 / 密码错误的提示必须一样
+			name: "账号被禁用且密码错误", password: "wrong-password-0001",
+			expect: func(mock sqlmock.Sqlmock) {
+				mock.ExpectQuery("SELECT .* FROM `admin_users`").WillReturnRows(userRow(0))
+				mock.ExpectQuery("SELECT .* FROM `admin_user_logins`").WillReturnRows(loginRow())
+			},
+			lookup: userRow(0), logUser: 7,
+			reason: "用户名或密码错误", code: 401, message: "用户名或密码错误",
+		},
+		{
+			// 没有密码登录方式：对外与密码错误一致，登录日志记真实原因供管理员排查
+			name: "没有密码登录方式", password: "policy-password-0001",
+			expect: func(mock sqlmock.Sqlmock) {
+				mock.ExpectQuery("SELECT .* FROM `admin_users`").WillReturnRows(userRow(1))
+				mock.ExpectQuery("SELECT .* FROM `admin_user_logins`").
+					WillReturnRows(sqlmock.NewRows([]string{"login_id", "user_id", "login_credential", "salt", "status"}))
+			},
+			lookup: userRow(1), logUser: 7,
+			reason: "未设置用户名密码登录方式", code: 401, message: "用户名或密码错误",
 		},
 		{
 			name: "用户表查询出错", password: "policy-password-0001",

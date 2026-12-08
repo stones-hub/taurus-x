@@ -224,3 +224,41 @@ test('frontend sources never read or write a token in localStorage', () => {
   const hint = readFileSync(new URL('../src/utils/auth-hint.ts', import.meta.url), 'utf8')
   assert.doesNotMatch(hint, /localStorage\.(getItem|setItem)\(/)
 })
+
+test('front error reporter drops ResizeObserver noise but still reports real errors', () => {
+  const posted: { message: string }[] = []
+  const listeners: Record<string, (event: unknown) => void> = {}
+  class FakeErrorEvent {
+    message: string
+    filename = 'app.js'
+    lineno = 1
+    colno = 2
+    error = undefined
+    target = null
+    constructor(message: string) { this.message = message }
+  }
+  const fakeAxios = {
+    create: () => ({ post: (_url: string, payload: { message: string }) => { posted.push(payload); return Promise.resolve() } }),
+    isAxiosError: () => false,
+  }
+  const frontError = evaluateModule('../src/utils/frontError.ts', {
+    axios: fakeAxios,
+    '../api/http': { ApiError: class {}, baseURL: '' },
+  }, {
+    window: { addEventListener: (type: string, fn: (event: unknown) => void) => { listeners[type] = fn }, location: { href: 'http://app/' } },
+    ErrorEvent: FakeErrorEvent,
+  })
+  frontError.setupFrontErrorReporting()
+  for (const message of [
+    'ResizeObserver loop completed with undelivered notifications.',
+    'ResizeObserver loop limit exceeded',
+    'Uncaught Error: ResizeObserver loop completed with undelivered notifications.',
+  ]) {
+    listeners.error(new FakeErrorEvent(message))
+  }
+  assert.deepEqual(posted, [])
+  listeners.error(new FakeErrorEvent('TypeError: x is undefined'))
+  assert.equal(posted.length, 1)
+  assert.equal(posted[0].message, 'TypeError: x is undefined')
+  assert.equal(frontError.isBenignBrowserNoise('ResizeObserver is not defined'), false)
+})

@@ -16,6 +16,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"strings"
+	"sync"
 
 	"golang.org/x/crypto/bcrypt"
 )
@@ -105,6 +106,28 @@ func VerifyPassword(password, stored, salt string) bool {
 		return bcrypt.CompareHashAndPassword([]byte(stored), []byte(password)) == nil
 	}
 	return subtle.ConstantTimeCompare([]byte(LegacyHashPassword(password, salt)), []byte(stored)) == 1
+}
+
+// dummyHash 只用于 SimulatePasswordCheck 的固定 bcrypt 散列，cost 与真实散列一致，
+// 首次用到时才算（启动时不白付一次 bcrypt）。
+var dummyHash = sync.OnceValue(func() []byte {
+	hashed, err := bcrypt.GenerateFromPassword([]byte("taurus-x timing equalizer"), bcryptCost)
+	if err != nil {
+		panic("helper: 生成计时对齐用的 bcrypt 散列失败: " + err.Error())
+	}
+	return hashed
+})
+
+// SimulatePasswordCheck 跑一次与 VerifyPassword 等价耗时的 bcrypt 比较，结果丢弃。
+//
+// 登录时账号不存在 / 没有密码凭证也要调用它：否则这两种情况会比「账号存在但密码
+// 错误」快一个 bcrypt 的时间（50~100ms），攻击者按响应时间就能枚举出哪些用户名存在。
+// 超长密码与 VerifyPassword 一样直接返回，两条路径的耗时特征保持一致。
+func SimulatePasswordCheck(password string) {
+	if len(password) > MaxPasswordBytes {
+		return
+	}
+	_ = bcrypt.CompareHashAndPassword(dummyHash(), []byte(password))
 }
 
 // NeedsRehash 存储值是否需要升级成 bcrypt（即当前是旧格式）。

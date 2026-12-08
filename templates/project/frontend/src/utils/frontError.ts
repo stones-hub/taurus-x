@@ -53,6 +53,23 @@ function isApiFailure(reason: unknown): boolean {
   return axios.isAxiosError(reason) || reason instanceof ApiError
 }
 
+/**
+ * 浏览器自身的无害告警，不是业务代码的异常。
+ *
+ * ResizeObserver 在一帧内没能把尺寸变化通知完时会抛这条（Element Plus 的表格、
+ * 弹窗在布局抖动时就会触发）。它不影响功能，规范里也只是一条提示，但每次窗口缩放
+ * 都会打一条，几分钟就能把前端错误日志表灌满，把真正的 JS 异常淹没。
+ * Chrome 的旧文案是 "loop limit exceeded"，新文案是 "loop completed with undelivered notifications"。
+ */
+const BENIGN_BROWSER_NOISE = [/^ResizeObserver loop (limit exceeded|completed with undelivered notifications)/]
+
+export function isBenignBrowserNoise(message: string | undefined | null): boolean {
+  if (!message) return false
+  // Firefox / 某些 Chrome 版本会带 "Uncaught " 或 "Error: " 前缀
+  const normalized = message.replace(/^(Uncaught\s+)?(Error:\s*)?/, '')
+  return BENIGN_BROWSER_NOISE.some((pattern) => pattern.test(normalized))
+}
+
 /** 安装全局错误捕获 */
 export function setupFrontErrorReporting() {
   // 1. 同步运行时错误
@@ -63,6 +80,7 @@ export function setupFrontErrorReporting() {
       return
     }
     const e = event as ErrorEvent
+    if (isBenignBrowserNoise(e.message)) return
     report({
       message: truncate(e.message || 'Unknown error', 1000),
       source: truncate(e.filename ? `${e.filename}:${e.lineno}:${e.colno}` : '', 500),

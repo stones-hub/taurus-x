@@ -5,6 +5,10 @@ services:
     restart: unless-stopped
     environment:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root123456}
+      # root 只允许容器内本机登录（docker exec ... mysql -uroot）。镜像默认会建 root@'%'，
+      # 同一 docker 网络里任何容器都能拿 root 远程连。应用用下面的专用账号，不需要 root。
+      # 只在首次初始化数据卷时生效，已有数据卷见 README「已知风险与待办」。
+      MYSQL_ROOT_HOST: localhost
       MYSQL_DATABASE: {{ .DBName }}
       MYSQL_USER: {{ .DBName }}
       MYSQL_PASSWORD: ${MYSQL_PASSWORD:-change-me-123456}

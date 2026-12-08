@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createSessionActions, registerLocalReset, clearLocalAuth } from '../src/store/session.ts'
+import { createSessionActions, crossTabLock, registerLocalReset, clearLocalAuth } from '../src/store/session.ts'
 import { collectPages } from '../src/utils/pagination.ts'
 
 test('logout calls server first; failure preserves local state', async () => {
@@ -80,4 +80,38 @@ test('logout before queued refresh prevents successor creation', async () => {
   await logout
   await assert.rejects(refresh, /会话/)
   assert.equal(rotations, 0)
+})
+
+test('cross-tab lock serializes refreshes from different tabs on the shared cookie', async () => {
+  // 模拟两个标签页：各自一套 createSessionActions（各自的 pending 队列），共用一把锁和一份 Cookie。
+  let cookie = 'v1'
+  const rotated: string[] = []
+  let tail: Promise<unknown> = Promise.resolve()
+  const sharedLock = <R>(operation: () => Promise<R>): Promise<R> => {
+    const run = tail.then(operation)
+    tail = run.catch(() => {})
+    return run
+  }
+  const tab = () => createSessionActions({
+    revoke: async () => {},
+    rotate: async () => {
+      const presented = cookie
+      await new Promise((resolve) => setTimeout(resolve, 5))
+      if (presented !== cookie) throw new Error('401 stale token')
+      cookie = `${presented}+`
+      rotated.push(presented)
+      return cookie
+    },
+    clear: () => {},
+    save: () => {},
+    active: () => true,
+    lock: sharedLock,
+  })
+  await Promise.all([tab().refresh(), tab().refresh(), tab().refresh()])
+  assert.deepEqual(rotated, ['v1', 'v1+', 'v1++'])
+})
+
+test('crossTabLock falls back to direct execution without Web Locks', async () => {
+  const lock = crossTabLock('test')
+  assert.equal(await lock(async () => 42), 42)
 })
