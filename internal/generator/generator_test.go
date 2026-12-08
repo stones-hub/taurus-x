@@ -166,7 +166,7 @@ func assertToolchainAndDeps(t *testing.T, outDir string, selected []string) {
 	t.Helper()
 	goMod := readFile(t, filepath.Join(outDir, "backend", "go.mod"))
 	if strings.Count(goVersion, ".") != 2 {
-		t.Fatalf("goVersion 必须写到补丁版本（如 1.27.3），实际 %q", goVersion)
+		t.Fatalf("goVersion 必须写到补丁版本（如 1.27.4），实际 %q", goVersion)
 	}
 	if !strings.Contains(goMod, "\ngo "+goVersion+"\n") {
 		t.Errorf("生成项目 go.mod 的 go 指令应为 %s", goVersion)
@@ -315,17 +315,17 @@ func TestUntaggedGolangImages(t *testing.T) {
 		}
 	}
 	for _, line := range []string{
-		"FROM golang:1.27.3-alpine AS backend-builder",
-		"docker pull mirror.example/library/golang:1.27.3-alpine",
+		"FROM golang:1.27.4-alpine AS backend-builder",
+		"docker pull mirror.example/library/golang:1.27.4-alpine",
 		"若官方基础镜像（`golang`、`node`、`alpine` 等）拉取超时",
 		"go env -w GOPROXY=https://proxy.golang.org,direct",
 		"# FROM golang AS commented",
 		// 注释行有意忽略（见 untaggedGolangImages 的说明）
 		"# ARG GO_IMAGE=golang",
 		"    build:\n      args:\n        # - GO_IMAGE=golang\n",
-		"ARG GO_IMAGE=golang:1.27.3-alpine",
+		"ARG GO_IMAGE=golang:1.27.4-alpine",
 		"ARG GOPROXY=https://goproxy.cn,direct",
-		"    build:\n      args:\n        GOPROXY: https://proxy.golang.org,direct\n        - GO_IMAGE=golang:1.27.3-alpine\n",
+		"    build:\n      args:\n        GOPROXY: https://proxy.golang.org,direct\n        - GO_IMAGE=golang:1.27.4-alpine\n",
 		// args 块结束后的同名键不是构建参数
 		"    build:\n      args:\n        A: b\n    environment:\n      GO_IMAGE: golang\n",
 	} {

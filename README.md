@@ -34,7 +34,7 @@
 
 **不包含订单、客户、财务等业务模块，也不是业务代码自动生成器。** 备份恢复、压测、漏洞扫描都是工具和步骤，演练和基准要在你的环境实际执行。
 
-- 技术栈：后端 Go 1.27.3、Taurus Pro 组件、GORM、Google Wire；前端 Vue 3、TypeScript、Vite、Element Plus、Pinia；MySQL 8.0、Redis 7。
+- 技术栈：后端 Go 1.27.4、Taurus Pro 组件、GORM、Google Wire；前端 Vue 3、TypeScript、Vite、Element Plus、Pinia；MySQL 8.0、Redis 7。
 - 运行形态：前端编译为静态文件由 Go 后端托管，一个 HTTP 端口（默认 9080）同时提供页面和接口，运行时不需要 Node；开发时前端用 Vite。
 - 模板随 taurus-x 程序一起打包，生成时不联网下载模板。生成的项目是独立代码，**以后升级 taurus-x 不会改动已生成的项目**（见 [5.3](#53-已生成的项目不会跟着更新)）。
 
@@ -58,7 +58,7 @@
 
 ## 3. 准备环境
 
-使用脚手架本身只需要 **Go 1.27.3 或更高版本**（安装 taurus-x，生成时在后端执行 `go mod tidy` 和 Wire 代码生成）和**能访问 Go 依赖源的网络**（可通过 `GOPROXY` 指定代理）。从源码构建时另需 Git。
+使用脚手架本身只需要 **Go 1.27.4 或更高版本**（安装 taurus-x，生成时在后端执行 `go mod tidy` 和 Wire 代码生成）和**能访问 Go 依赖源的网络**（可通过 `GOPROXY` 指定代理）。从源码构建时另需 Git。
 
 ```bash
 go version
@@ -143,6 +143,7 @@ v0.8.0 修复了一个**高危越权**：旧版本生成的项目里，持有「
 | 登录防账号枚举、拒绝新旧密码相同 | `service/auth_service.go`、`helper/crypto.go`、`controller/auth_controller.go`；前端 `views/profile/index.vue` | 建议 |
 | 前端刷新跨标签页串行、过滤 ResizeObserver 告警 | 前端 `store/session.ts`、`store/auth.ts`、`utils/frontError.ts` | 可选 |
 | MySQL root 只允许容器内登录 | `docker-compose.yml` 的 `MYSQL_ROOT_HOST`（只对新数据卷生效，已有库按生成项目 README「已知风险与待办 → 安全」第 6 条删除 `root@'%'`） | 建议 |
+| Go 标准库漏洞 GO-2026-6859（`net/http` 的 HTTP/1 服务端可被打崩，Go 1.27.3 受影响） | 把 Go 升到 1.27.4：`backend/go.mod`、`scripts/loadtest/go.mod`、`scripts/sbomcheck/go.mod` 的 `go` 行，`Dockerfile` 的 `golang:1.27.4-alpine`，构建机的 Go 一并升级后重新构建 | **必须** |
 
 升级后行为上的变化，需要提前告知使用者：
 
@@ -212,7 +213,7 @@ my-admin/
 
 写文件、`go mod tidy` 或 Wire 任一步失败时，**已经写出的文件保留在原地，不会自动删除**，方便排查；这样的目录不算生成成功。因为失败发生在打印下一步提示之前，**这次的初始管理员密码不会显示**。
 
-1. **先看错误原因**：常见的是网络或代理拉不到 Go 依赖、本机 Go 低于 1.27.3、Go 缓存目录没有写权限、磁盘空间不足。
+1. **先看错误原因**：常见的是网络或代理拉不到 Go 依赖、本机 Go 低于 1.27.4、Go 缓存目录没有写权限、磁盘空间不足。
 2. **修好原因后，推荐在新的空目录重新生成**（输出目录填一个新的空目录，例如 `./my-admin-2`），会得到完整的项目和新的随机初始密码。
 3. 确实要沿用失败目录时，在它的后端目录补跑依赖整理和 Wire 并确认能编译。这种做法下初始密码从未显示过，`init.sql` 里的散列对应的密码无人知道：首次登录前必须按生成项目 README「初始管理员」一节重置管理员密码，或者干脆重新生成。
 

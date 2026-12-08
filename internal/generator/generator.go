@@ -33,7 +33,7 @@ const wirePkg = "github.com/google/wire/cmd/wire"
 // 生成项目的 Go 版本与模板写死的依赖版本；模板（go.mod、Dockerfile、文档）和测试都从这里取值，
 // 升级时只改这一处。Docker 构建镜像为 golang:<goVersion>-alpine。
 const (
-	goVersion   = "1.27.3"
+	goVersion   = "1.27.4"
 	wireVersion = "v0.7.0"
 	jwtVersion  = "v5.3.1"
 )
