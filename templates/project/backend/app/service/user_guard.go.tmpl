@@ -226,20 +226,33 @@ type operatorAuthority struct {
 	Ceiling map[uint64]bool
 }
 
-// lockOperatorAuthority 角色管理入口在事务开头调用：锁操作人的用户行（与 guardUserWrite
+// lockOperatorAuthority 建角色入口在事务开头调用：锁操作人的用户行（与 guardUserWrite
 // 同一个锁锚、同一个顺序：先用户行，再身份），当前读身份与授权上限。
-// 操作人账号不存在时 fail closed。
+// 操作人账号不存在时 fail closed。改 / 删 / 启停已有角色走 lockMutableRole（锁序不同，见那里）。
 func lockOperatorAuthority(ctx context.Context, tx *repo.Tx, operatorID uint64) (*operatorAuthority, error) {
+	if err := lockOperatorRow(ctx, tx, operatorID); err != nil {
+		return nil, err
+	}
+	return readOperatorAuthority(ctx, tx, operatorID)
+}
+
+// lockOperatorRow 锁定操作人的用户行；没有操作人或账号已不存在时 fail closed。
+func lockOperatorRow(ctx context.Context, tx *repo.Tx, operatorID uint64) error {
 	if operatorID == 0 {
-		return nil, ErrForbidden
+		return ErrForbidden
 	}
 	locked, err := lockUserRowsAscending(ctx, tx, operatorID)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if locked[operatorID] == nil {
-		return nil, ErrForbidden
+		return ErrForbidden
 	}
+	return nil
+}
+
+// readOperatorAuthority 当前读操作人的身份与授权上限（调用方须已锁住其用户行）。
+func readOperatorAuthority(ctx context.Context, tx *repo.Tx, operatorID uint64) (*operatorAuthority, error) {
 	roles, err := currentUserRoles(ctx, tx, operatorID)
 	if err != nil {
 		return nil, err

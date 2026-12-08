@@ -194,4 +194,12 @@ func TestSimulatePasswordCheck_CostsAsMuchAsRealVerify(t *testing.T) {
 	if simulate < verify/2 {
 		t.Fatalf("计时对齐耗时 %v，远低于真实校验 %v：账号是否存在可被计时探测", simulate, verify)
 	}
+	// 旧 SHA-256 散列 / 空凭证的校验本身只要几微秒，也必须补齐到一次 bcrypt
+	legacy := minOf(func() { VerifyPassword("Wrong-pass-1", LegacyHashPassword(testPassword, "salt"), "salt") })
+	empty := minOf(func() { VerifyPassword("Wrong-pass-1", "", "") })
+	for name, d := range map[string]time.Duration{"旧 SHA-256 凭证": legacy, "空凭证": empty} {
+		if d < verify/2 {
+			t.Errorf("%s校验耗时 %v，远低于 bcrypt 校验 %v：这类账号可被计时枚举", name, d, verify)
+		}
+	}
 }

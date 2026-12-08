@@ -129,16 +129,20 @@ type throttle struct {
 }
 
 // hit 记一次事件。距上次输出已满 interval（或从未输出）时返回本窗口累计次数与 true，并清零。
-func (t *throttle) hit(now time.Time) (uint64, bool) {
+func (t *throttle) hit(now time.Time) (uint64, bool) { return t.hitN(now, 1) }
+
+// hitN 一次记 n 个事件（合批写失败时整批一起记），先累加再判断是否输出，
+// 返回的累计次数包含这 n 个 —— 逐个 hit 的话只有第一个落在输出里，其余被推到下一个窗口。
+func (t *throttle) hitN(now time.Time, n uint64) (uint64, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.pending++
+	t.pending += n
 	if !t.last.IsZero() && now.Sub(t.last) < t.interval {
 		return 0, false
 	}
-	n := t.pending
+	total := t.pending
 	t.pending, t.last = 0, now
-	return n, true
+	return total, true
 }
 
 // flush 取出还没输出过的累计次数并清零（退出时补一条汇总）。
@@ -347,16 +351,7 @@ func safeLogCall(fn func() error) (err error) {
 // recordFailure 计 n 条写失败，并（限频）告警。
 func (q *logQueue) recordFailure(kind string, n int, err error) {
 	total := q.failed.Add(uint64(n))
-	var (
-		pending uint64
-		ok      bool
-	)
-	for i := 0; i < n; i++ {
-		if c, hit := q.failWarn.hit(time.Now()); hit {
-			pending, ok = pending+c, true
-		}
-	}
-	if ok {
+	if pending, ok := q.failWarn.hitN(time.Now(), uint64(n)); ok {
 		q.logf("%s写入失败 %d 条（累计 %d 条），最近一次错误: %v\n", kind, pending, total, err)
 	}
 }

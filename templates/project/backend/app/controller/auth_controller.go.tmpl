@@ -78,6 +78,13 @@ func (c *AuthController) Login(w http.ResponseWriter, r *http.Request) {
 	// 以预算本身是否到期为准，不依赖驱动 / ORM 把 context 错误原样包进错误链
 	verifyTimedOut := errors.Is(verifyCtx.Err(), context.DeadlineExceeded)
 	cancelVerify()
+	if errors.Is(err, service.ErrLoginBackend) && !verifyTimedOut && r.Context().Err() != nil {
+		// 客户端在校验完成前断开（不是数据库的问题）：不记后端错误，按用户名记一条失败，
+		// 「某个 IP 对某账号的尝试」这个信号不能因为对方设了很短的超时就变成匿名的「服务异常」。
+		// 响应写不回去了，不再写。
+		c.recordLoginFailureByName(r, req.Username, "客户端在校验完成前断开")
+		return
+	}
 	if errors.Is(err, service.ErrLoginBackend) {
 		// 数据库等内部错误只进服务端日志，不回给客户端，也不写进管理端可见的登录日志。
 		log.Printf("登录校验失败: %v\n", err)

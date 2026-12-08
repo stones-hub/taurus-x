@@ -977,13 +977,6 @@ func assertSessionRevocationWiring(t *testing.T, outDir string) {
 	}
 }
 
-// assertUserManageGuardWiring 目标账号保护的布线契约：
-// 有 user/update、update-status、delete 接口权限不等于可以动超管账号。
-//
-// 这里只断结构（判定是否在写之前、是否在同一事务里、handler 是否把 JWT 操作人传下去）；
-// 行为由生成项目里的 app/controller/user_admin_guard_test.go 用 sqlmock 在**真实调用链**
-// 上验证「拒绝时零写入」，两者缺一不可：
-// 原来的漏洞恰恰是「纯守卫单测全绿，但守卫排在三次独立提交的最后一步」。
 // assertDatabaseStallHardening MySQL 卡住 / 客户端断开 / 慢盘时的三处加固（E2E 实测发现）：
 //   - 登录校验有数据库预算，不再挂到客户端放弃；默认 DSN 带 socket 超时；
 //   - 登录审计写入脱离请求取消，客户端断开不丢失败登录记录；
@@ -1102,6 +1095,25 @@ func assertRBACGrantCeilingWiring(t *testing.T, outDir string) {
 		}
 	}
 
+	// 改 / 启停角色还要衡量持有人（防借角色管理把更大的人拉下来）；删角色的「是否有人持有」在锁内当前读
+	for _, fn := range []string{
+		"func (s *AdminRoleService) UpdateRole(ctx context.Context, operatorID uint64,",
+		"func (s *AdminRoleService) UpdateRoleStatus(ctx context.Context, operatorID, roleID uint64,",
+	} {
+		if !strings.Contains(funcBody(roleSvc, fn), "checkRoleHoldersWithinGrant(ctx, tx, auth,") {
+			t.Errorf("%s 没有衡量角色持有人：普通管理员可禁用 / 改小更高权限账号持有的角色", fn)
+		}
+	}
+	del := funcBody(roleSvc, "func (s *AdminRoleService) DeleteRole(ctx context.Context, operatorID, roleID uint64)")
+	if lock, holders := strings.Index(del, "lockMutableRole("), strings.Index(del, "UserIDsByRoleIDForShare("); lock < 0 || holders < lock {
+		t.Error("DeleteRole 的「是否已绑定用户」不在锁住角色之后当前读：并发分配会留下孤儿关联")
+	}
+	// 锁序：先排他锁目标角色，再读操作人身份 / 上限（反过来两个同角色持有人并发编辑必然死锁）
+	mutable := funcBody(roleSvc, "func lockMutableRole(")
+	if lockRole, readAuth := strings.Index(mutable, "LockByRoleIDAnyStatus("), strings.Index(mutable, "readOperatorAuthority("); lockRole < 0 || readAuth < lockRole {
+		t.Error("lockMutableRole 在锁目标角色之前读操作人身份 / 上限：共享锁升级排他锁会死锁")
+	}
+
 	// 权限定义的写入只允许超管
 	permCtl := readFile(t, filepath.Join(backend, "app", "controller", "permission_controller.go"))
 	for _, fn := range []string{"AddPermission", "UpdatePermission", "DeletePermission", "UpdatePermissionStatus", "UpdatePermissionIsSystem"} {
@@ -1116,6 +1128,13 @@ func assertRBACGrantCeilingWiring(t *testing.T, outDir string) {
 	}
 }
 
+// assertUserManageGuardWiring 目标账号保护的布线契约：
+// 有 user/update、update-status、delete 接口权限不等于可以动超管账号。
+//
+// 这里只断结构（判定是否在写之前、是否在同一事务里、handler 是否把 JWT 操作人传下去）；
+// 行为由生成项目里的 app/controller/user_admin_guard_test.go 用 sqlmock 在**真实调用链**
+// 上验证「拒绝时零写入」，两者缺一不可：
+// 原来的漏洞恰恰是「纯守卫单测全绿，但守卫排在三次独立提交的最后一步」。
 func assertUserManageGuardWiring(t *testing.T, outDir string) {
 	t.Helper()
 

@@ -356,6 +356,12 @@ func (s *AdminRoleService) UpdateRole(ctx context.Context, operatorID uint64, re
 		if err := CheckPermissionsWithinGrant(auth.IsSuperAdmin, auth.Ceiling, req.PermissionIDs); err != nil {
 			return err
 		}
+		// 改权限集合会改变每个持有人的权力：持有人里有比自己大的，就不能动（只改名不影响任何人）
+		if !samePermissionSet(currentPerms, req.PermissionIDs) {
+			if err := checkRoleHoldersWithinGrant(ctx, tx, auth, req.RoleID); err != nil {
+				return err
+			}
+		}
 		if req.RoleName != "" {
 			if err := tx.Role().UpdateByID(ctx, req.RoleID, map[string]interface{}{"role_name": req.RoleName}); err != nil {
 				return err
@@ -381,14 +387,6 @@ func (s *AdminRoleService) UpdateRole(ctx context.Context, operatorID uint64, re
 
 // DeleteRole 删除角色（系统角色不能删，绑定用户不能删；事务整体提交）
 func (s *AdminRoleService) DeleteRole(ctx context.Context, operatorID, roleID uint64) error {
-	userRoles, err := s.userRoleRepo.FindByRoleID(ctx, roleID)
-	if err != nil {
-		return err
-	}
-	if len(userRoles) > 0 {
-		return helper.NewBizError("该角色已绑定用户，无法删除")
-	}
-
 	// 判定 + 删权限关联 + 删角色，任一失败整体回滚
 	return s.store.RunInTx(ctx, func(tx *repo.Tx) error {
 		auth, role, currentPerms, err := lockMutableRole(ctx, tx, operatorID, roleID, "删除")
@@ -397,6 +395,16 @@ func (s *AdminRoleService) DeleteRole(ctx context.Context, operatorID, roleID ui
 		}
 		if err := CheckPermissionsWithinGrant(auth.IsSuperAdmin, auth.Ceiling, currentPerms); err != nil {
 			return err
+		}
+		// 「有没有人持有」必须在锁住角色行之后当前读：放在事务外读，读完到删除之间
+		// 并发的分配角色会提交成功，删完留下指向不存在角色的关联行。
+		// 分配角色会共享锁读目标角色行，与这里的排他锁互斥，所以锁到之后读到的就是最终事实。
+		holders, err := tx.UserRole().UserIDsByRoleIDForShare(ctx, roleID)
+		if err != nil {
+			return err
+		}
+		if len(holders) > 0 {
+			return helper.NewBizError("该角色已绑定用户，无法删除")
 		}
 		rolePermissions, err := tx.RolePermission().FindByRoleID(ctx, roleID)
 		if err != nil {
@@ -423,20 +431,29 @@ func (s *AdminRoleService) UpdateRoleStatus(ctx context.Context, operatorID, rol
 		if err != nil {
 			return err
 		}
-		// 启用一个比自己大的角色等于给持有它的人提权，禁用它等于把比自己大的人拉下来
+		// 启用一个比自己大的角色等于给持有它的人提权
 		if err := CheckPermissionsWithinGrant(auth.IsSuperAdmin, auth.Ceiling, currentPerms); err != nil {
+			return err
+		}
+		// 禁用一个小角色同样会把持有它的、比自己大的人拉下来
+		if err := checkRoleHoldersWithinGrant(ctx, tx, auth, roleID); err != nil {
 			return err
 		}
 		return tx.Role().UpdateByID(ctx, roleID, map[string]interface{}{"status": status})
 	})
 }
 
-// lockMutableRole 角色写入口的公共前置：锁操作人并当前读权力事实 → 锁目标角色行 →
-// 系统角色拒绝 → 排他锁当前读该角色现有的权限 ID。返回锁定后读到的角色行与事实，
-// 供调用方判定授权上限并继续写入。
+// lockMutableRole 角色写入口的公共前置：锁操作人用户行 → 排他锁目标角色行 →
+// 系统角色拒绝 → 排他锁当前读该角色现有的权限 ID → 当前读操作人身份与授权上限。
+// 返回锁定后读到的角色行与事实，供调用方判定授权上限并继续写入。
+//
+// 顺序不能换成「先读操作人身份 / 上限，再锁目标角色」：身份与上限的读取会对操作人
+// 自己持有的角色行、角色权限行加共享锁，目标角色恰好是其中之一时（两个都持有角色 R
+// 的管理员同时编辑 R），两笔事务都先拿到共享锁、再都要排他锁，必然互相死锁。
+// 先拿排他锁，同一角色上的并发编辑就退化为排队；本事务再读自己已持有排他锁的行不冲突。
+// 锁序仍与用户管理路径一致：先用户行，再角色。
 func lockMutableRole(ctx context.Context, tx *repo.Tx, operatorID, roleID uint64, action string) (*operatorAuthority, *model.AdminRole, []uint64, error) {
-	auth, err := lockOperatorAuthority(ctx, tx, operatorID)
-	if err != nil {
+	if err := lockOperatorRow(ctx, tx, operatorID); err != nil {
 		return nil, nil, nil, err
 	}
 	role, err := tx.Role().LockByRoleIDAnyStatus(ctx, roleID)
@@ -450,7 +467,69 @@ func lockMutableRole(ctx context.Context, tx *repo.Tx, operatorID, roleID uint64
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	auth, err := readOperatorAuthority(ctx, tx, operatorID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	return auth, role, perms, nil
+}
+
+// checkRoleHoldersWithinGrant 非超管修改角色权限 / 启停角色时，这个角色的每一个持有人
+// 都必须在操作人的授权上限之内（与 guardUserWrite 管理账号同一条口径）：否则借角色管理
+// 就能绕过用户管理，把比自己大的人拉下来（禁用他持有的某个小角色、删掉其中的权限）。
+//
+// 「每个持有人 ⊆ 上限」等价于「所有持有人权限的并集 ⊆ 上限」，所以固定三条查询，
+// 不随持有人数量增长。持有人里有超管直接拒绝。
+//
+// 这里**刻意不加锁**（快照读，事务里此前只有加锁读，读到的是此刻已提交的事实）：
+// 角色路径已持有目标角色的排他锁，再去共享锁持有人的关联行，与用户管理路径
+// （先锁关联行、再共享锁角色行）正好反序，一人启停角色、一人编辑持有人就会死锁。
+// 代价是一个很窄的窗口：判定之后、提交之前恰好有人给持有人加了更大的角色，
+// 本次修改仍会生效 —— 后果是那个人的这个小角色被改，不是任何人被提权。
+func checkRoleHoldersWithinGrant(ctx context.Context, tx *repo.Tx, auth *operatorAuthority, roleID uint64) error {
+	if auth.IsSuperAdmin {
+		return nil
+	}
+	userRoles, err := tx.UserRole().FindByRoleID(ctx, roleID)
+	if err != nil || len(userRoles) == 0 {
+		return err
+	}
+	holders := make([]uint64, 0, len(userRoles))
+	for _, ur := range userRoles {
+		holders = append(holders, ur.UserID)
+	}
+	heldRoles, err := tx.UserRole().RoleIDsByUserIDs(ctx, holders)
+	if err != nil {
+		return err
+	}
+	hasSuper, err := tx.Role().ContainsRoleCode(ctx, heldRoles, constants.SuperAdminRoleCode)
+	if err != nil {
+		return err
+	}
+	if hasSuper {
+		return ErrForbidden
+	}
+	perms, err := tx.RolePermission().PermissionIDsByRoleIDs(ctx, heldRoles)
+	if err != nil {
+		return err
+	}
+	return CheckPermissionsWithinGrant(false, auth.Ceiling, perms)
+}
+
+// samePermissionSet 两组权限 ID 作为集合是否相同（忽略顺序与重复）。
+func samePermissionSet(a, b []uint64) bool {
+	set := make(map[uint64]bool, len(a))
+	for _, id := range a {
+		set[id] = true
+	}
+	seen := make(map[uint64]bool, len(b))
+	for _, id := range b {
+		if !set[id] {
+			return false
+		}
+		seen[id] = true
+	}
+	return len(seen) == len(set)
 }
 
 // checkPermissionIDsExist 校验这组权限 ID 都存在（只读，在事务之前做）。

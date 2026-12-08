@@ -93,9 +93,17 @@ func LegacyHashPassword(password, salt string) string {
 //
 // stored 为空串（没设过密码 / 数据异常）一律不通过：空串既不是 bcrypt 格式，
 // 旧路径也不可能有哪个密码的 SHA-256 等于空串。
+//
+// 计时：每次调用都花掉一次 bcrypt 的时间。旧格式 / 空串路径本身只要几微秒，
+// 不补齐的话，「还没升级的旧账号」会比「不存在的账号」（登录时跑 SimulatePasswordCheck）
+// 快一个 bcrypt，按响应时间就能把这批账号枚举出来。
 func VerifyPassword(password, stored, salt string) bool {
 	if stored == "" {
+		SimulatePasswordCheck(password)
 		return false
+	}
+	if !IsBcryptHash(stored) {
+		SimulatePasswordCheck(password)
 	}
 	if IsBcryptHash(stored) {
 		// 超长密码在 HashPassword 处就被拒了，这里也不给它机会：

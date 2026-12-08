@@ -105,5 +105,31 @@ func (r *AdminUserRoleRepository) LockGrantablePermissionIDs(ctx context.Context
 	return ids, err
 }
 
+// UserIDsByRoleIDForShare 共享锁当前读持有某个角色的全部账号 ID（走 idx_role_id）。
+// 用于删除角色前确认「没有人持有它」：锁住扫描到的关联行与间隙，判定到提交之间
+// 别人不能把这个角色新分给谁。
+func (r *AdminUserRoleRepository) UserIDsByRoleIDForShare(ctx context.Context, roleID uint64) ([]uint64, error) {
+	rows, err := r.findLocking(ctx, lockForShare, "role_id = ?", roleID)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]uint64, 0, len(rows))
+	for _, ur := range rows {
+		ids = append(ids, ur.UserID)
+	}
+	return ids, nil
+}
+
+// RoleIDsByUserIDs 一组账号持有的全部角色 ID（去重，不看角色状态，快照读不加锁）。
+func (r *AdminUserRoleRepository) RoleIDsByUserIDs(ctx context.Context, userIDs []uint64) ([]uint64, error) {
+	if len(userIDs) == 0 {
+		return nil, nil
+	}
+	var ids []uint64
+	err := r.db.WithContext(ctx).Model(&model.AdminUserRole{}).
+		Where("user_id IN ?", userIDs).Distinct().Pluck("role_id", &ids).Error
+	return ids, err
+}
+
 // UserRole 返回用户-角色关联仓储
 func (r repoSet) UserRole() *AdminUserRoleRepository { return NewAdminUserRoleRepositoryWithDB(r.db) }

@@ -247,10 +247,13 @@ func TestAccessLog_FullQueueDoesNotBlockRequest(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("日志队列满时请求被阻塞")
 	}
-	// worker 取走第一条时会顺手带走「当时已在队列里」的至多 1 条（容量为 1）合成一批，
-	// 然后卡在写入上；队列里再留 1 条，其余全部丢弃：至少丢 7 条，至多丢 8 条。
-	if dropped := q.dropped.Load(); dropped < 7 || dropped > 8 {
-		t.Fatalf("丢弃计数应为 7 或 8，实际 %d", dropped)
+	// 被接收的条数取决于 worker 何时被调度（10 个请求在另一个 goroutine 里一口气跑完）：
+	//   - worker 还没来得及取：队列里始终只有第 1 条，其余 9 条全部丢弃；
+	//   - worker 取走第 1 条并顺手带走「当时已在队列里」的至多 1 条（容量为 1）合成一批，
+	//     卡在写入上，队列里再留 1 条：最多接收 3 条、丢 7 条。
+	// 所以丢弃数在 7..9 之间；要守住的是「请求不阻塞、丢弃被计数、worker 多攥的条数有上界」。
+	if dropped := q.dropped.Load(); dropped < 7 || dropped > 9 {
+		t.Fatalf("丢弃计数应在 7..9 之间，实际 %d", dropped)
 	}
 }
 
@@ -691,7 +694,8 @@ func TestLogQueue_BatchTimeoutIsNotRetriedPerRow(t *testing.T) {
 		},
 		file: func(any) {},
 	}
-	q := newLogQueue(100, 1, (&recordingLogf{}).logf)
+	logs := &recordingLogf{}
+	q := newLogQueue(100, 1, logs.logf)
 	q.writeTimeout = 50 * time.Millisecond
 	q.enqueue(requestLogJob{kind: "访问日志", batch: b, entry: 0})
 	// 等 worker 取走第一条并卡住，再积压 10 条后放行：这 10 条合成一批，然后超时
@@ -713,5 +717,9 @@ func TestLogQueue_BatchTimeoutIsNotRetriedPerRow(t *testing.T) {
 	}
 	if calls.Load() > 3 {
 		t.Fatalf("超时后不应逐条重试，实际写入调用 %d 次", calls.Load())
+	}
+	// 整批失败的告警要报整批的条数，不能只报 1 条、把其余推到下一个告警窗口
+	if logs.count("访问日志写入失败 10 条（累计 10 条）") != 1 {
+		t.Fatalf("整批失败的告警条数不对: %v", logs.lines)
 	}
 }

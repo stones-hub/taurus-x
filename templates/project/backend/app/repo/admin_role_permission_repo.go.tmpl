@@ -48,6 +48,18 @@ func (r *AdminRolePermissionsRepository) PermissionIDsByRoleIDsForShare(ctx cont
 	return permissionIDsOf(rows), nil
 }
 
+// PermissionIDsByRoleIDs 一组角色名下的全部权限 ID（快照读不加锁）。
+// 只用于「衡量角色持有人」这类刻意不加锁的判定，授权上限本身一律用 ForShare 版本。
+func (r *AdminRolePermissionsRepository) PermissionIDsByRoleIDs(ctx context.Context, roleIDs []uint64) ([]uint64, error) {
+	if len(roleIDs) == 0 {
+		return nil, nil
+	}
+	var ids []uint64
+	err := r.db.WithContext(ctx).Model(&model.AdminRolePermissions{}).
+		Where("role_id IN ?", roleIDs).Distinct().Pluck("permission_id", &ids).Error
+	return ids, err
+}
+
 // LockPermissionIDsByRoleID 加排他锁当前读某个角色名下的全部权限 ID。
 // 用于「改 / 删 / 启停这个角色」：本事务接下来要改这些行（或这个角色），用排他锁。
 func (r *AdminRolePermissionsRepository) LockPermissionIDsByRoleID(ctx context.Context, roleID uint64) ([]uint64, error) {

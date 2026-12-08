@@ -16,6 +16,7 @@ import (
 	"database/sql/driver"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	sqlmock "github.com/DATA-DOG/go-sqlmock"
@@ -44,17 +45,60 @@ func expectLockRole(mock sqlmock.Sqlmock, id identity, permIDs ...uint64) {
 	mock.ExpectQuery(lockSel("admin_role_permissions")).WithArgs(id.roleID).WillReturnRows(rows)
 }
 
-// expectOrdinaryOperator 登记「锁定非超管操作人 + 当前读身份 + 授权上限」（lockOperatorAuthority）。
+// expectOrdinaryOperator 登记「锁定非超管操作人 + 当前读身份 + 授权上限」（lockOperatorAuthority，建角色用）。
 func expectOrdinaryOperator(mock sqlmock.Sqlmock) {
 	expectLockUserRow(mock, operatorOrdinaryID, "operator")
 	expectRolesOf(mock, operatorOrdinaryID, ordinaryRole)
 	expectCeiling(mock, operatorOrdinaryID, ordinaryRolePerms...)
 }
 
-// expectSuperOperator 超管：不读授权上限。
-func expectSuperOperator(mock sqlmock.Sqlmock) {
+// expectOrdinaryRoleWrite 改 / 删 / 启停已有角色的前置（lockMutableRole）：锁操作人用户行 →
+// 排他锁目标角色与它的权限 → 再读操作人身份与上限。先锁目标角色是为了避免
+// 「两个持有该角色的管理员并发编辑它」时共享锁升级排他锁的死锁，顺序反了第二条就对不上。
+func expectOrdinaryRoleWrite(mock sqlmock.Sqlmock, target identity, targetPerms ...uint64) {
+	expectLockUserRow(mock, operatorOrdinaryID, "operator")
+	expectLockRole(mock, target, targetPerms...)
+	expectRolesOf(mock, operatorOrdinaryID, ordinaryRole)
+	expectCeiling(mock, operatorOrdinaryID, ordinaryRolePerms...)
+}
+
+// expectSuperRoleWrite 超管版本：不读授权上限。
+func expectSuperRoleWrite(mock sqlmock.Sqlmock, target identity, targetPerms ...uint64) {
 	expectLockUserRow(mock, operatorSuperID, "super")
+	expectLockRole(mock, target, targetPerms...)
 	expectRolesOf(mock, operatorSuperID, superRole)
+}
+
+// expectRoleHolders 登记「衡量角色持有人」的三条快照读（checkRoleHoldersWithinGrant）：
+// 持有人 → 持有人的全部角色 → 其中有没有超管 → 这些角色的全部权限。
+// hasSuper 为真时第四条不会发出。
+func expectRoleHolders(mock sqlmock.Sqlmock, roleID uint64, holders []uint64, heldRoles []uint64, hasSuper bool, perms ...uint64) {
+	hr := sqlmock.NewRows([]string{"id", "user_id", "role_id"})
+	for i, u := range holders {
+		hr.AddRow(i+1, u, roleID)
+	}
+	mock.ExpectQuery(sel("admin_user_roles")).WithArgs(roleID).WillReturnRows(hr)
+	if len(holders) == 0 {
+		return
+	}
+	rr := sqlmock.NewRows([]string{"role_id"})
+	for _, id := range heldRoles {
+		rr.AddRow(id)
+	}
+	mock.ExpectQuery("SELECT DISTINCT .*role_id.* FROM .?admin_user_roles").WillReturnRows(rr)
+	n := 0
+	if hasSuper {
+		n = 1
+	}
+	mock.ExpectQuery("SELECT count\\(\\*\\) FROM .?admin_roles").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(n))
+	if hasSuper {
+		return
+	}
+	pr := sqlmock.NewRows([]string{"permission_id"})
+	for _, id := range perms {
+		pr.AddRow(id)
+	}
+	mock.ExpectQuery("SELECT DISTINCT .*permission_id.* FROM .?admin_role_permissions").WillReturnRows(pr)
 }
 
 // ---------- 角色管理 ----------
@@ -89,8 +133,7 @@ func TestUpdateRole_OrdinaryAdminCannotAddPermissionToOwnRole(t *testing.T) {
 	next := append(append([]uint64{}, ordinaryRolePerms...), 243)
 	expectPermissionsExist(mock, next...)
 	mock.ExpectBegin()
-	expectOrdinaryOperator(mock)
-	expectLockRole(mock, ordinaryRole, ordinaryRolePerms...)
+	expectOrdinaryRoleWrite(mock, ordinaryRole, ordinaryRolePerms...)
 	mock.ExpectRollback()
 
 	rec := httptest.NewRecorder()
@@ -111,8 +154,7 @@ func TestUpdateRole_OrdinaryAdminCannotEditMorePrivilegedRole(t *testing.T) {
 
 	expectPermissionsExist(mock, 201)
 	mock.ExpectBegin()
-	expectOrdinaryOperator(mock)
-	expectLockRole(mock, powerRole, powerRolePerms...)
+	expectOrdinaryRoleWrite(mock, powerRole, powerRolePerms...)
 	mock.ExpectRollback()
 
 	rec := httptest.NewRecorder()
@@ -131,8 +173,7 @@ func TestUpdateRoleStatus_OrdinaryAdminCannotToggleMorePrivilegedRole(t *testing
 	c, mock := newRoleController(t)
 
 	mock.ExpectBegin()
-	expectOrdinaryOperator(mock)
-	expectLockRole(mock, powerRole, powerRolePerms...)
+	expectOrdinaryRoleWrite(mock, powerRole, powerRolePerms...)
 	mock.ExpectRollback()
 
 	rec := httptest.NewRecorder()
@@ -149,8 +190,9 @@ func TestUpdateRoleStatus_OrdinaryAdminTogglesRoleWithinOwn(t *testing.T) {
 	c, mock := newRoleController(t)
 
 	mock.ExpectBegin()
-	expectOrdinaryOperator(mock)
-	expectLockRole(mock, ordinaryRole, 201, 204)
+	expectOrdinaryRoleWrite(mock, ordinaryRole, 201, 204)
+	// 持有人：操作人自己（上限之内）
+	expectRoleHolders(mock, roleOrdinaryID, []uint64{operatorOrdinaryID}, []uint64{roleOrdinaryID}, false, ordinaryRolePerms...)
 	mock.ExpectExec(upd("admin_roles")).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 
@@ -169,8 +211,7 @@ func TestUpdateRole_SuperAdminUnrestricted(t *testing.T) {
 
 	expectPermissionsExist(mock, 201, 243)
 	mock.ExpectBegin()
-	expectSuperOperator(mock)
-	expectLockRole(mock, ordinaryRole, 201)
+	expectSuperRoleWrite(mock, ordinaryRole, 201)
 	mock.ExpectExec(upd("admin_roles")).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery(sel("admin_role_permissions")).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "role_id", "permission_id"}).AddRow(1, roleOrdinaryID, 201))
@@ -186,6 +227,139 @@ func TestUpdateRole_SuperAdminUnrestricted(t *testing.T) {
 
 	if got := respCode(t, rec); got != http.StatusOK {
 		t.Errorf("超管改角色应成功，实际 body.code = %d，body = %s", got, rec.Body.String())
+	}
+	assertNoUnexpectedSQL(t, mock)
+}
+
+// TestUpdateRoleStatus_CannotDisableRoleHeldByMorePrivilegedUser 角色本身在上限之内，
+// 但持有它的人比操作人大：禁用它等于借角色管理把那个人拉下来（用户管理那边会 403）。零写入。
+func TestUpdateRoleStatus_CannotDisableRoleHeldByMorePrivilegedUser(t *testing.T) {
+	c, mock := newRoleController(t)
+
+	mock.ExpectBegin()
+	expectOrdinaryRoleWrite(mock, ordinaryRole, 201)
+	// 持有人 T（id 30）还持有 powerRole：并集里有操作人没有的 243
+	expectRoleHolders(mock, roleOrdinaryID, []uint64{30}, []uint64{roleOrdinaryID, rolePowerID}, false, powerRolePerms...)
+	mock.ExpectRollback()
+
+	rec := httptest.NewRecorder()
+	c.UpdateRoleStatus(rec, jwtRequest(t, operatorOrdinaryID, dto.UpdateRoleStatusRequest{RoleID: roleOrdinaryID, Status: 0}))
+
+	if got := respCode(t, rec); got != http.StatusForbidden {
+		t.Errorf("禁用更高权限账号持有的角色应回 403，实际 body.code = %d，body = %s", got, rec.Body.String())
+	}
+	assertNoUnexpectedSQL(t, mock)
+}
+
+// TestUpdateRoleStatus_CannotDisableRoleHeldBySuperAdmin 持有人里有超管：直接拒绝。
+func TestUpdateRoleStatus_CannotDisableRoleHeldBySuperAdmin(t *testing.T) {
+	c, mock := newRoleController(t)
+
+	mock.ExpectBegin()
+	expectOrdinaryRoleWrite(mock, ordinaryRole, 201)
+	expectRoleHolders(mock, roleOrdinaryID, []uint64{operatorSuperID}, []uint64{roleOrdinaryID, roleSuperID}, true)
+	mock.ExpectRollback()
+
+	rec := httptest.NewRecorder()
+	c.UpdateRoleStatus(rec, jwtRequest(t, operatorOrdinaryID, dto.UpdateRoleStatusRequest{RoleID: roleOrdinaryID, Status: 0}))
+
+	if got := respCode(t, rec); got != http.StatusForbidden {
+		t.Errorf("禁用超管持有的角色应回 403，实际 body.code = %d", got)
+	}
+	assertNoUnexpectedSQL(t, mock)
+}
+
+// TestUpdateRole_CannotStripPermissionFromRoleHeldByMorePrivilegedUser 从角色里删权限同样会削弱持有人。
+func TestUpdateRole_CannotStripPermissionFromRoleHeldByMorePrivilegedUser(t *testing.T) {
+	c, mock := newRoleController(t)
+
+	expectPermissionsExist(mock, 201)
+	mock.ExpectBegin()
+	expectOrdinaryRoleWrite(mock, ordinaryRole, 201, 204)
+	expectRoleHolders(mock, roleOrdinaryID, []uint64{30}, []uint64{roleOrdinaryID, rolePowerID}, false, powerRolePerms...)
+	mock.ExpectRollback()
+
+	rec := httptest.NewRecorder()
+	c.UpdateRole(rec, jwtRequest(t, operatorOrdinaryID, dto.UpdateRoleRequest{
+		RoleID: roleOrdinaryID, RoleName: "运维", PermissionIDs: []uint64{201},
+	}))
+
+	if got := respCode(t, rec); got != http.StatusForbidden {
+		t.Errorf("削弱更高权限账号持有的角色应回 403，实际 body.code = %d", got)
+	}
+	assertNoUnexpectedSQL(t, mock)
+}
+
+// TestUpdateRole_RenameOnlyDoesNotMeasureHolders 权限集合不变（只改名）不影响任何持有人：不衡量持有人。
+func TestUpdateRole_RenameOnlyDoesNotMeasureHolders(t *testing.T) {
+	c, mock := newRoleController(t)
+
+	expectPermissionsExist(mock, 204, 201)
+	mock.ExpectBegin()
+	expectOrdinaryRoleWrite(mock, ordinaryRole, 201, 204)
+	mock.ExpectExec(upd("admin_roles")).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(sel("admin_role_permissions")).WillReturnRows(sqlmock.NewRows([]string{"id", "role_id", "permission_id"}).
+		AddRow(1, roleOrdinaryID, 201).AddRow(2, roleOrdinaryID, 204))
+	mock.ExpectExec(del("admin_role_permissions")).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(del("admin_role_permissions")).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(ins("admin_role_permissions")).WillReturnResult(sqlmock.NewResult(10, 1))
+	mock.ExpectExec(ins("admin_role_permissions")).WillReturnResult(sqlmock.NewResult(11, 1))
+	mock.ExpectCommit()
+
+	rec := httptest.NewRecorder()
+	c.UpdateRole(rec, jwtRequest(t, operatorOrdinaryID, dto.UpdateRoleRequest{
+		RoleID: roleOrdinaryID, RoleName: "运维二组", PermissionIDs: []uint64{204, 201},
+	}))
+
+	if got := respCode(t, rec); got != http.StatusOK {
+		t.Errorf("只改名应成功，实际 body.code = %d，body = %s", got, rec.Body.String())
+	}
+	assertNoUnexpectedSQL(t, mock)
+}
+
+// TestDeleteRole_BindingCheckedInsideLock 「是否已绑定用户」在锁住角色之后当前读（FOR SHARE）：
+// 事务外先读的话，读完到删除之间的并发分配会留下孤儿关联。有人持有时零写入。
+func TestDeleteRole_BindingCheckedInsideLock(t *testing.T) {
+	c, mock := newRoleController(t)
+
+	mock.ExpectBegin()
+	expectOrdinaryRoleWrite(mock, ordinaryRole, 201)
+	mock.ExpectQuery(shareSel("admin_user_roles")).WithArgs(roleOrdinaryID).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "role_id"}).AddRow(1, 30, roleOrdinaryID))
+	mock.ExpectRollback()
+
+	rec := httptest.NewRecorder()
+	c.DeleteRole(rec, jwtRequest(t, operatorOrdinaryID, dto.RoleIDRequest{RoleID: roleOrdinaryID}))
+
+	if got := respCode(t, rec); got == http.StatusOK {
+		t.Error("已绑定用户的角色不能删除")
+	}
+	// 必须是被这条检查拒绝的，而不是撞上未预期语句后回滚碰巧失败
+	if !strings.Contains(rec.Body.String(), "该角色已绑定用户，无法删除") {
+		t.Errorf("应以「已绑定用户」拒绝，实际 body = %s", rec.Body.String())
+	}
+	assertNoUnexpectedSQL(t, mock)
+}
+
+// TestDeleteRole_UnboundRoleDeleted 没人持有、在上限之内：删权限关联再删角色。
+func TestDeleteRole_UnboundRoleDeleted(t *testing.T) {
+	c, mock := newRoleController(t)
+
+	mock.ExpectBegin()
+	expectOrdinaryRoleWrite(mock, ordinaryRole, 201)
+	mock.ExpectQuery(shareSel("admin_user_roles")).WithArgs(roleOrdinaryID).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "role_id"}))
+	mock.ExpectQuery(sel("admin_role_permissions")).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "role_id", "permission_id"}).AddRow(1, roleOrdinaryID, 201))
+	mock.ExpectExec(del("admin_role_permissions")).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(del("admin_roles")).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	rec := httptest.NewRecorder()
+	c.DeleteRole(rec, jwtRequest(t, operatorOrdinaryID, dto.RoleIDRequest{RoleID: roleOrdinaryID}))
+
+	if got := respCode(t, rec); got != http.StatusOK {
+		t.Errorf("删除未绑定的角色应成功，实际 body.code = %d，body = %s", got, rec.Body.String())
 	}
 	assertNoUnexpectedSQL(t, mock)
 }
