@@ -302,6 +302,8 @@ docker compose up -d --build
 docker compose ps
 ```
 
+上面两条也可以用 `make deploy-docker`（即 `scripts/deploy/docker-deploy.sh`）代替：它先检查 compose / buildx、`.env` 的权限和必填项、`docker-data` 的属主，再构建启动并等 `/health` 就绪；app 容器已经存在时拒绝执行（那是更新，见 9.3）。
+
 app 端口映射 `9080:9080` 绑定所有网卡：直接对外时用防火墙只放行需要的来源；前面加 nginx 时改成 `"127.0.0.1:9080:9080"` 并按 6.3 设置 `TRUSTED_PROXIES`。以后改了 `.env` 或 app 的 `environment`，用 `docker compose up -d --no-deps app` 重建 app 才生效（`restart` 不重新读配置）。
 
 **构建架构与国内网络**：镜像默认按构建机架构编译，**不要**在 compose 里写 `platform:`。为另一种架构出包用 `docker buildx build --platform linux/amd64 -t <你的镜像仓库>/{{ .ProjectName }}-app:<tag> --push .`，交叉构建的镜像必须在目标架构机器上实际启动验证。Go 依赖代理默认 `goproxy.cn`，可用 `docker compose build --build-arg GOPROXY=https://proxy.golang.org,direct app` 覆盖。官方基础镜像拉取失败时**不要配置来源不明的全局镜像代理**，从你明确信任的加速源预拉并打回原始标签：
@@ -359,7 +361,16 @@ cd /data/app && mysql -u {{ .DBName }} -p {{ .DBName }} < scripts/sql/init.sql
 cd /data/app/backend && sudo -u <运行用户> ./build/{{ .ProjectName }} -config ./config -env .env.local
 ```
 
-**交给进程守护**（supervisor / systemd / launchd 均可），必须满足：
+**交给进程守护**（supervisor / systemd / launchd 均可）。用 systemd 时项目自带模板 `deploy/systemd/app.service`，已按下面的要求写好（运行用户、45 秒停止等待、异常退出自动重启、标准输出落文件、基本加固）；部署目录不是 `/data/app` 或运行用户不是 `app` 时，先改文件里标了「改」的几行：
+
+```bash
+sudo cp deploy/systemd/app.service /etc/systemd/system/{{ .ProjectName }}.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now {{ .ProjectName }}
+systemctl status {{ .ProjectName }}
+```
+
+用其他守护工具时自行配置，必须满足：
 
 - 以运行用户启动，**不要改成 root**；工作目录是 `/data/app/backend`，命令 `/data/app/backend/build/{{ .ProjectName }} -config ./config -env .env.local`；异常退出自动重启，标准输出写到 `backend/logs/` 下单独的文件。
 - 停止时先发 SIGTERM，**停止等待不少于 45 秒**再强杀：supervisor `stopwaitsecs=45`（默认只等 10 秒，必须改）、systemd `TimeoutStopSec=45`、launchd `ExitTimeOut` 为 `45`。程序优雅退出最坏约 37.7 秒（第十一节「优雅退出」），等待太短会丢日志、断在途请求。
@@ -678,6 +689,8 @@ docker compose up -d --no-deps app
 docker compose ps
 ```
 
+上面这组命令可以用 `make update-docker REF=<要发布的 tag 或提交号>`（即 `scripts/deploy/docker-update.sh`）代替：先构建（失败时切回原版本，线上不变），再留回滚副本和旧镜像标签（`~/{{ .ProjectName }}-rollback/<旧提交号>-<时间>/`），然后停 app、启动新版本、等 `/health` 就绪。有增量 SQL 且新旧程序不能共存时加 `MIGRATE=1`：停掉 app 后脚本暂停，等你按 9.4 执行完 SQL 再按回车继续。脚本**不备份、不执行 SQL、不改 `.env`**，健康检查不过时不自动回退。
+
 日常更新不要用不带服务名的 `docker compose up -d --build`，它会检查并可能重建所有服务。数据在 `mysql-data` 卷里，替换 app 不会还原数据库，但数据安全靠备份，不靠「没加 `-v`」。
 
 **原生部署**：在**独立的构建目录**（例如 `~/{{ .ProjectName }}-build`，不是运行中的 `/data/app`）里 `git checkout` 新版本并按 6.2 构建，构建失败不影响线上。然后留回滚副本（程序、`config/`、前端 `dist` 与 `.env.local`）；用守护工具**先停止** app（最多等 45 秒退出），再按需迁移（9.4），再用构建目录的新产物替换程序与前端——停止后再替换，不写运行中的文件：
@@ -690,6 +703,8 @@ cp ~/{{ .ProjectName }}-build/backend/build/{{ .ProjectName }} /data/app/backend
 rm -rf /data/app/frontend/dist
 cp -a ~/{{ .ProjectName }}-build/frontend/dist /data/app/frontend/dist
 ```
+
+留副本、停止、替换、启动这几步可以用 `make update-native BUILD_DIR=<构建目录>`（即 `scripts/deploy/native-update.sh`，在部署目录或构建目录里执行都可以；部署目录不是 `/data/app` 加 `APP_DIR=`，服务名与程序名不同加 `SERVICE=`，有增量 SQL 加 `MIGRATE=1`）代替：回滚副本放在 `~/{{ .ProjectName }}-rollback/<时间>/`，默认用 `sudo systemctl stop / start {{ .ProjectName }}` 停止和启动（其他守护工具用环境变量 `STOP_CMD` / `START_CMD` 指定），新旧 `config/` 有差异时只列出文件、不覆盖，最后等 `/health` 就绪并检查程序没有以 root 运行。
 
 `config/` 不要整目录覆盖：与新版本对比后合并新增或变更的配置项。`.env.local` 只按新版本说明追加新增变量，改完按 6.2 重新 `chown` / `chmod`。然后用守护工具启动，按 9.2 第 6 步验证。
 
@@ -714,6 +729,8 @@ docker exec {{ .ProjectName }}-mysql rm -f /tmp/migration.sql
 | 迁移完成后发现新程序有问题 | 表结构已是新版本 | 先停止 app。确认旧程序能在新表结构上运行时，只换回旧程序（数据库不动）；否则修复后重新发布，或按上一行做联合回退（备份之后的写入会丢失） |
 
 换回旧程序（**不会**回滚数据库，也不会自动还原数据）。先确认旧程序和旧配置能在**当前**表结构上运行（9.1）；不能时不要只回退代码，改走上表的联合回退。代码、前端、配置要配套回退；`.env` / `.env.local` 只按项改回这次更新改过的配置，**不整体覆盖**，`DB_DSN` 保持当前要用的库（联合回退时是 8.9 的恢复目标）和仍有效的凭据：
+
+两种方式都有对应的脚本，做的就是下面的命令：Docker 用 `make rollback-docker`（默认用最近一次 `update-docker` 留的副本），原生用 `make rollback-native FROM=<回滚目录>`。脚本**不回滚数据库、不还原 `.env` / `.env.local`**，只在它们与副本不同时提醒你核对。
 
 - **Docker**：先停止 app、切回旧源码（旧的 `docker-compose.yml` 等）、把回滚标签打回 `latest`；对照回滚副本 `~/{{ .ProjectName }}-rollback/<旧版本>/env` 用编辑器核对 `.env`（核对其中的密码仍与数据库里的实际账号一致）；最后才只启动 app：
 

@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# 原生部署更新（README 9.3）：检查新产物 → 留回滚副本 → 停服务 →（可选：暂停等你迁移）→ 替换程序和前端 → 启动 → 健康检查。
+#
+#   ./scripts/deploy/native-update.sh --build-dir <构建目录> [--app-dir /data/app] [--service <服务名>] [--pause-for-migration]
+#
+# --build-dir   已经按 README 6.2 构建好新版本的独立目录（里面有 backend/build/<程序>、frontend/dist、backend/config）。
+#               不要在运行中的部署目录里构建。
+# --app-dir     部署目录，默认 /data/app。
+# --service     systemd 服务名，默认与程序同名。用 supervisor 等其他守护工具时改用环境变量：
+#               STOP_CMD='sudo supervisorctl stop my-admin' START_CMD='sudo supervisorctl start my-admin'
+# --pause-for-migration  停掉服务之后暂停，等你执行完增量 SQL（README 9.4）按回车再继续。
+#
+# 脚本不做的事：不备份（先按 README 8.5 备份）、不执行 SQL、不覆盖 config/ 和 .env.local
+# （只列出新旧 config 的差异，由你合并）。启动后健康检查不过时不自动回退。
+set -euo pipefail
+
+# shellcheck source=scripts/deploy/common.sh
+. "$(dirname "$0")/common.sh"
+
+build_dir=""
+app_dir=/data/app
+service=""
+pause=0
+while [ $# -gt 0 ]; do
+	case $1 in
+	--build-dir) [ $# -ge 2 ] || deploy_die "--build-dir 后面要跟目录"; build_dir=$2; shift 2 ;;
+	--app-dir) [ $# -ge 2 ] || deploy_die "--app-dir 后面要跟目录"; app_dir=$2; shift 2 ;;
+	--service) [ $# -ge 2 ] || deploy_die "--service 后面要跟服务名"; service=$2; shift 2 ;;
+	--pause-for-migration) pause=1; shift ;;
+	*) deploy_die "不认识的参数 $1" ;;
+	esac
+done
+[ -n "$build_dir" ] || deploy_die "用法: $0 --build-dir <构建目录> [--app-dir /data/app] [--service <服务名>] [--pause-for-migration]"
+build_dir=$(cd "$build_dir" && pwd) || deploy_die "构建目录不存在"
+app_dir=$(cd "$app_dir" && pwd) || deploy_die "部署目录不存在"
+[ "$build_dir" != "$app_dir" ] || deploy_die "构建目录不能就是部署目录：在独立目录里构建，失败才不影响线上"
+
+# 程序名在生成项目时确定；改过二进制名时用环境变量 BINARY 覆盖。
+binary=${BINARY:-{{ .ProjectName }}}
+[ -f "$app_dir/backend/build/$binary" ] || deploy_die "$app_dir/backend/build/$binary 不存在：这不是已部署的目录（改过程序名时设置 BINARY）"
+deploy_validate_ref "$binary"
+service=${service:-$binary}
+deploy_validate_ref "$service"
+stop_cmd=${STOP_CMD:-sudo systemctl stop $service}
+start_cmd=${START_CMD:-sudo systemctl start $service}
+
+new_bin=$build_dir/backend/build/$binary
+[ -f "$new_bin" ] && [ -x "$new_bin" ] || deploy_die "构建目录里没有 backend/build/$binary：先按 README 6.2 构建"
+[ -f "$build_dir/frontend/dist/index.html" ] || deploy_die "构建目录里没有 frontend/dist/index.html：前端还没构建"
+[ -d "$app_dir/frontend/dist" ] || deploy_die "$app_dir/frontend/dist 不存在"
+
+stamp=$(date +%Y%m%d-%H%M%S)
+rollback_dir=$(deploy_make_rollback_dir "$binary" "$stamp")
+cp -a "$app_dir/backend/build/$binary" "$app_dir/backend/config" "$app_dir/frontend/dist" "$rollback_dir/"
+if [ -f "$app_dir/backend/.env.local" ]; then
+	cp "$app_dir/backend/.env.local" "$rollback_dir/env.local" 2>/dev/null ||
+		deploy_info "读不到 .env.local（属于别的用户），没有留它的副本；需要时自行备份"
+fi
+printf '%s\n' "$binary" >"$rollback_dir/binary"
+printf '%s\n' "$app_dir" >"$rollback_dir/app-dir"
+deploy_mark_latest "$binary" "$rollback_dir"
+deploy_info "回滚副本: $rollback_dir（可能含 .env.local 里的秘密，只有你可读）"
+
+if [ -d "$build_dir/backend/config" ] && ! diff -rq "$app_dir/backend/config" "$build_dir/backend/config" >/dev/null 2>&1; then
+	deploy_info "新旧 config/ 有差异，脚本不覆盖线上的 config/，请对比后手动合并："
+	diff -rq "$app_dir/backend/config" "$build_dir/backend/config" >&2 || true
+fi
+
+deploy_info "停止服务：$stop_cmd（最多等 45 秒优雅退出）"
+$stop_cmd
+
+if [ "$pause" = 1 ]; then
+	printf '\n服务已停止。现在执行增量 SQL（README 9.4），确认没有 ERROR 后回到这里按回车继续；\n要放弃这次更新，按 Ctrl+C 后执行：%s\n' "$start_cmd" >&2
+	read -r _
+fi
+
+# 先复制到同目录的临时文件再改名：改名是原子的，中途失败不会留下半个程序。
+deploy_info "替换程序与前端"
+cp "$new_bin" "$app_dir/backend/build/.$binary.new"
+chmod 755 "$app_dir/backend/build/.$binary.new"
+mv -f "$app_dir/backend/build/.$binary.new" "$app_dir/backend/build/$binary"
+rm -rf "$app_dir/frontend/dist.new"
+cp -a "$build_dir/frontend/dist" "$app_dir/frontend/dist.new"
+rm -rf "$app_dir/frontend/dist"
+mv "$app_dir/frontend/dist.new" "$app_dir/frontend/dist"
+
+deploy_info "启动服务：$start_cmd"
+$start_cmd
+
+if ! deploy_wait_health; then
+	deploy_die "新版本健康检查没有通过。看 $app_dir/backend/logs/ 下的日志；换回旧程序：$(dirname "$0")/native-rollback.sh --from $rollback_dir（不会回滚数据库，先读 README 9.5）"
+fi
+# 程序不能以 root 运行（README 6.4）。
+if ps -eo user=,args= | awk -v bin="/build/$binary" '$1 == "root" && substr($2, length($2) - length(bin) + 1) == bin { found = 1 } END { exit !found }'; then
+	deploy_die "程序正以 root 运行：检查守护工具的运行用户配置（README 6.2）"
+fi
+deploy_info "更新完成。"
+deploy_final_reminder

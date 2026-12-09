@@ -1,0 +1,54 @@
+# {{ .ProjectName }} 的 systemd 服务模板（原生部署，README 6.2）。
+#
+# 用法（部署目录不是 /data/app、运行用户不是 app 时，先把下面带「改」字的行改掉）：
+#   sudo cp deploy/systemd/app.service /etc/systemd/system/{{ .ProjectName }}.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now {{ .ProjectName }}
+#   systemctl status {{ .ProjectName }}
+#
+# 前提：已按 README 6.2 建好运行用户、.env.local（640，属组为运行组）和 backend/logs（属主为运行用户）。
+
+[Unit]
+Description={{ .ProjectName }} admin backend
+# 只保证启动顺序，不要求 MySQL / Redis 装在本机（装在别的机器上时这两个单元不存在，会被忽略）。
+After=network-online.target mysql.service mysqld.service redis-server.service redis.service
+Wants=network-online.target
+# Redis 连不上时程序立即退出、由下面的 Restart 每 5 秒重试；不限制重试次数，等依赖恢复。
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# 改：运行用户和组。不要用 root。
+User=app
+Group=app
+# 改：部署目录。
+WorkingDirectory=/data/app/backend
+ExecStart=/data/app/backend/build/{{ .ProjectName }} -config ./config -env .env.local
+
+# 正常停止（SIGTERM）退出码为 0，不重启；崩溃、被强杀、启动自检失败都会重启。
+Restart=on-failure
+RestartSec=5
+
+# 优雅退出最坏约 37.7 秒（README 第十一节）。等待不能少于 45 秒，否则会断在途请求、丢日志。
+KillSignal=SIGTERM
+TimeoutStopSec=45
+
+# 进程标准输出（启动失败原因、限流汇总）追加到文件。改：与部署目录保持一致。
+# 文件不存在时由 systemd 以 root 创建（权限 640，查看要 sudo）；想让运行用户或运维账号直接能读，
+# 启动前先自己建好这个文件并设好属主和权限。需要轮转时用 logrotate 的 copytruncate。
+StandardOutput=append:/data/app/backend/logs/stdout.log
+StandardError=inherit
+
+# 新建的日志、补录文件默认不给其他用户读。
+UMask=0027
+LimitNOFILE=65535
+
+# 加固：不能提权；/usr、/boot、/etc 只读；看不到 /home、/root、/run/user；独立的 /tmp。
+# 部署目录在 /home 下时删掉 ProtectHome，在 /tmp 下时删掉 PrivateTmp（都不建议）。
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

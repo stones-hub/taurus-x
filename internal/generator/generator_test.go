@@ -89,6 +89,7 @@ func TestGenerate_Combinations(t *testing.T) {
 			assertDatabaseStallHardening(t, outDir)
 			assertLoginEnumerationAndClientNoiseHardening(t, outDir)
 			assertRequestLogsAreNotDropped(t, outDir)
+			assertDeployTooling(t, outDir, tc.project)
 			assertStartupSelfCheckWiring(t, outDir)
 			assertPasswordHashing(t, outDir)
 			assertSystemPermissionOnlyPromotable(t, outDir)
@@ -648,6 +649,68 @@ func assertShutdownOrchestration(t *testing.T, outDir string, selected []string)
 		if !containsAll(grpcYAML, []string{"StartHook()", "taurus.Container.GRPC", "srv.Server()", "必须判空", "不会生效", "10MB"}) {
 			t.Error("grpc.yaml 应说明 service 在 StartHook 里注册到 srv.Server()、要判空、库的注册表不生效")
 		}
+	}
+}
+
+// assertDeployTooling 部署 / 更新 / 回退脚本和 systemd 模板随项目生成：脚本可执行、语法正确，
+// systemd 的停止等待与 README、compose 一致，根目录 .env（Docker 的密码）不进版本库。
+func assertDeployTooling(t *testing.T, outDir, projectName string) {
+	t.Helper()
+	for _, name := range []string{"common.sh", "docker-deploy.sh", "docker-update.sh", "docker-rollback.sh", "native-update.sh", "native-rollback.sh"} {
+		path := filepath.Join(outDir, "scripts", "deploy", name)
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Errorf("缺少部署脚本 %s: %v", name, err)
+			continue
+		}
+		if info.Mode().Perm()&0o111 == 0 {
+			t.Errorf("部署脚本 %s 应有可执行位", name)
+		}
+		if bash, err := exec.LookPath("bash"); err == nil {
+			if out, err := exec.Command(bash, "-n", path).CombinedOutput(); err != nil {
+				t.Errorf("部署脚本 %s 语法错误: %v\n%s", name, err, out)
+			}
+		}
+		if strings.Contains(readFile(t, path), "{{ .") {
+			t.Errorf("部署脚本 %s 里有没渲染的模板变量", name)
+		}
+	}
+	if !strings.Contains(readFile(t, filepath.Join(outDir, "scripts", "deploy", "native-update.sh")), "binary=${BINARY:-"+projectName+"}") {
+		t.Error("native-update.sh 的默认程序名应为项目名")
+	}
+	// 这两个脚本会在运行中 git checkout 换掉自己，主体必须放在函数里整体读入后再执行
+	for _, name := range []string{"docker-update.sh", "docker-rollback.sh"} {
+		if !strings.HasSuffix(strings.TrimSpace(readFile(t, filepath.Join(outDir, "scripts", "deploy", name))), `main "$@"`) {
+			t.Errorf("%s 的主体应放在 main 函数里并在文件末尾调用", name)
+		}
+	}
+	unit := readFile(t, filepath.Join(outDir, "deploy", "systemd", "app.service"))
+	if !containsAll(unit, []string{
+		"ExecStart=/data/app/backend/build/" + projectName + " -config ./config -env .env.local",
+		"WorkingDirectory=/data/app/backend",
+		"User=app",
+		"TimeoutStopSec=45",
+		"KillSignal=SIGTERM",
+		"Restart=on-failure",
+		"NoNewPrivileges=true",
+	}) || strings.Contains(unit, "User=root") {
+		t.Error("systemd 模板应以非 root 用户运行、停止等待 45 秒、异常退出自动重启")
+	}
+	if !strings.Contains("\n"+readFile(t, filepath.Join(outDir, ".gitignore")), "\n/.env\n") {
+		t.Error(".gitignore 应忽略根目录的 .env（Docker Compose 的密码和密钥）")
+	}
+	makefile := readFile(t, filepath.Join(outDir, "Makefile"))
+	readme := readFile(t, filepath.Join(outDir, "README.md"))
+	for _, target := range []string{"deploy-docker", "update-docker", "rollback-docker", "update-native", "rollback-native"} {
+		if !strings.Contains(makefile, "\n"+target+":\n") {
+			t.Errorf("Makefile 缺少目标 %s", target)
+		}
+		if !strings.Contains(readme, "make "+target) {
+			t.Errorf("README 应说明 make %s", target)
+		}
+	}
+	if !strings.Contains(readme, "deploy/systemd/app.service") {
+		t.Error("README 应说明 systemd 模板的用法")
 	}
 }
 

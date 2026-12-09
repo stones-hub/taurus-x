@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# 原生部署换回旧程序（README 9.5）：停服务 → 从回滚副本恢复程序、config/、前端 → 启动 → 健康检查。
+#
+#   ./scripts/deploy/native-rollback.sh --from <回滚目录> [--service <服务名>]
+#
+# --from     native-update.sh 留下的回滚目录（它在更新时打印过路径，默认在 ~/<程序名>-rollback/ 下）。
+# --service  systemd 服务名，默认与程序同名；其他守护工具用环境变量 STOP_CMD / START_CMD。
+#
+# **不会回滚数据库，也不会还原 .env.local**：先确认旧程序能在当前表结构上运行（README 9.1），
+# 不能时不要只回退代码，按 README 9.5 做联合回退。.env.local 请对照回滚目录里的 env.local 只改回本次更新改过的项。
+set -euo pipefail
+
+# shellcheck source=scripts/deploy/common.sh
+. "$(dirname "$0")/common.sh"
+
+from=""
+service=""
+while [ $# -gt 0 ]; do
+	case $1 in
+	--from) [ $# -ge 2 ] || deploy_die "--from 后面要跟回滚目录"; from=$2; shift 2 ;;
+	--service) [ $# -ge 2 ] || deploy_die "--service 后面要跟服务名"; service=$2; shift 2 ;;
+	*) deploy_die "不认识的参数 $1" ;;
+	esac
+done
+[ -n "$from" ] || deploy_die "用法: $0 --from <回滚目录> [--service <服务名>]"
+from=$(cd "$from" && pwd) || deploy_die "回滚目录不存在"
+[ -f "$from/binary" ] && [ -f "$from/app-dir" ] || deploy_die "$from 不是 native-update.sh 留下的回滚目录"
+binary=$(cat "$from/binary")
+app_dir=$(cat "$from/app-dir")
+deploy_validate_ref "$binary"
+[ -f "$from/$binary" ] && [ -d "$from/config" ] && [ -d "$from/dist" ] || deploy_die "回滚目录不完整（缺程序、config 或 dist）"
+[ -d "$app_dir/backend/build" ] || deploy_die "部署目录 $app_dir 不存在"
+service=${service:-$binary}
+deploy_validate_ref "$service"
+stop_cmd=${STOP_CMD:-sudo systemctl stop $service}
+start_cmd=${START_CMD:-sudo systemctl start $service}
+
+deploy_info "停止服务：$stop_cmd（停止后再复制，运行中覆盖程序文件会报 Text file busy）"
+$stop_cmd
+
+deploy_info "从 $from 恢复程序、config/、前端（数据库不动）"
+cp "$from/$binary" "$app_dir/backend/build/.$binary.old"
+chmod 755 "$app_dir/backend/build/.$binary.old"
+mv -f "$app_dir/backend/build/.$binary.old" "$app_dir/backend/build/$binary"
+rm -rf "$app_dir/backend/config" "$app_dir/frontend/dist"
+cp -a "$from/config" "$app_dir/backend/config"
+cp -a "$from/dist" "$app_dir/frontend/dist"
+if [ -f "$from/env.local" ] && ! cmp -s "$from/env.local" "$app_dir/backend/.env.local" 2>/dev/null; then
+	deploy_info "注意：当前 .env.local 与更新前留的副本不同（$from/env.local）。脚本不改 .env.local，请只改回本次更新改过的项，改完按 README 6.2 重新 chown / chmod。"
+fi
+
+deploy_info "启动服务：$start_cmd"
+$start_cmd
+
+if ! deploy_wait_health; then
+	deploy_die "旧版本健康检查也没有通过。看 $app_dir/backend/logs/ 下的日志；检查表结构是否已被迁移（README 9.5）"
+fi
+deploy_info "已换回旧程序。"
+deploy_final_reminder

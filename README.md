@@ -174,6 +174,18 @@ v0.8.0 及更早版本生成的项目，访问日志和操作日志走异步队�
 - **TCP 组件库升到 `taurus-pro-tcp` v0.2.1**：v0.2.0 会把每条收到的消息完整内容写进进程标准输出（消息体里的密码、令牌会明文进日志，日志体积也随消息量膨胀）。已有项目选了 tcp 组件的，在 `backend/` 下执行 `go get github.com/stones-hub/taurus-pro-tcp@v0.2.1 && go mod tidy` 后重新构建即可，无需改代码。
 - **补上 gRPC service 的注册说明**：在 `app/hooks/hook.go` 的 `StartHook()` 里注册到 `taurus.Container.GRPC.Server()`，见 `backend/config/autoload/grpc/grpc.yaml` 顶部注释。只是文档，行为没有变化。
 
+### 5.6 v0.10.0 升级说明（部署脚本与 systemd 模板）
+
+v0.10.0 起生成的项目自带部署、更新、回退脚本和 systemd 服务模板，原来 README 里要逐条执行的命令可以用一条 `make` 完成。都是新增文件，不改变已有行为；已有项目需要时按 5.3 的方法生成对照项目后复制：
+
+| 新增 | 文件 |
+|---|---|
+| Docker 首次部署、更新、回退；原生部署更新、回退 | `scripts/deploy/`（整个目录）、根目录 `Makefile` 的 `deploy-docker` / `update-docker` / `rollback-docker` / `update-native` / `rollback-native` 五个目标 |
+| systemd 服务模板（非 root 运行、45 秒停止等待、异常退出自动重启） | `deploy/systemd/app.service` |
+| 根目录 `.env`（Docker 的数据库密码、JWT 密钥）不进版本库 | `.gitignore` 加一行 `/.env`。**旧项目请检查 `git ls-files .env` 有没有输出**：有输出说明它已经被提交过，需要从版本库移除并更换里面的密码和密钥 |
+
+脚本只把生成项目 README 第六、九节的命令按顺序串起来：**不备份、不执行 SQL、不回滚数据库**，这三件事仍然要人来做。
+
 ## 6. 生成项目
 
 ### 6.1 运行与交互

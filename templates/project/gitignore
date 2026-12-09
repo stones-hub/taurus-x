@@ -12,6 +12,8 @@ backend/build/
 # 环境变量（含密钥）
 .env.local
 *.local
+# Docker Compose 的 .env（数据库密码、JWT 密钥）。只忽略根目录这一个：frontend/.env 是可以进版本库的非敏感配置
+/.env
 
 # 编辑器 / 系统
 .idea/

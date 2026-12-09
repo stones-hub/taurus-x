@@ -1,6 +1,7 @@
 # 统一脚本：启动后端、前端、打包
 .PHONY: backend-wire backend-run backend-build frontend-install frontend-dev frontend-build dev build \
-	db-backup db-restore sbom sbom-backend sbom-frontend vuln
+	db-backup db-restore sbom sbom-backend sbom-frontend vuln \
+	deploy-docker update-docker rollback-docker update-native rollback-native
 
 # ---------------------------- 后端 ----------------------------
 # 生成依赖注入代码（在 backend/ 下执行）
@@ -54,6 +55,34 @@ db-backup:
 db-restore:
 	if [ "$${CREATE:-}" = 1 ]; then set -- --create; else set --; fi; \
 	./scripts/db/restore.sh --file "$$BACKUP_FILE" --database "$$DB" --confirm "$$CONFIRM" "$$@"
+
+# 部署 / 更新 / 回退（README 第六、九节）。脚本只把文档里的命令按顺序串起来：不备份、不执行 SQL、不回滚数据库。
+#   make deploy-docker                                   首次 Docker 部署（先写好 .env）
+#   make update-docker REF=<tag 或提交号> [MIGRATE=1]     只重建 app；MIGRATE=1 时停掉 app 后暂停，等你执行增量 SQL
+#   make rollback-docker                                 换回上一次更新前的 app
+#   make update-native BUILD_DIR=<构建目录> [APP_DIR=/data/app] [SERVICE=<服务名>] [MIGRATE=1]
+#   make rollback-native FROM=<回滚目录> [SERVICE=<服务名>]
+deploy-docker:
+	./scripts/deploy/docker-deploy.sh
+
+update-docker:
+	if [ "$${MIGRATE:-}" = 1 ]; then set -- --pause-for-migration; else set --; fi; \
+	./scripts/deploy/docker-update.sh "$$REF" "$$@"
+
+rollback-docker:
+	./scripts/deploy/docker-rollback.sh
+
+update-native:
+	set --; \
+	if [ -n "$${APP_DIR:-}" ]; then set -- "$$@" --app-dir "$$APP_DIR"; fi; \
+	if [ -n "$${SERVICE:-}" ]; then set -- "$$@" --service "$$SERVICE"; fi; \
+	if [ "$${MIGRATE:-}" = 1 ]; then set -- "$$@" --pause-for-migration; fi; \
+	./scripts/deploy/native-update.sh --build-dir "$$BUILD_DIR" "$$@"
+
+rollback-native:
+	set --; \
+	if [ -n "$${SERVICE:-}" ]; then set -- "$$@" --service "$$SERVICE"; fi; \
+	./scripts/deploy/native-rollback.sh --from "$$FROM" "$$@"
 
 # SBOM（CycloneDX 1.6 JSON），输出到 artifacts/sbom/（已被 .gitignore 忽略）。
 # 工具先写临时文件，再用 scripts/sbomcheck（标准库小工具）校验格式、spec 版本、组件与依赖关系非空、
